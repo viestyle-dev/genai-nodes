@@ -1,10 +1,12 @@
-"""Pace LLM requests: one in flight, newest pending wins, interval and daily cap.
+"""Pace LLM requests: one in flight, a waiting policy, interval and daily cap.
 
 Requests only start from an explicit trigger. While one is running, a new
-trigger replaces any waiting request instead of queuing; requests are spaced
-by ``min_interval``; a per-day counter (persisted next to the graph's data)
-caps spending; a 429 pauses requests for the time the provider asked for and
-re-sends the newest request once.
+trigger either replaces the waiting request (``queue_size`` 0: the newest
+wins, for nodes that describe the latest state) or waits in line
+(``queue_size`` > 0: first in, first out, for nodes where every request
+counts); requests are spaced by ``min_interval``; a per-day counter
+(persisted next to the graph's data) caps spending; a 429 pauses requests for
+the time the provider asked for and re-sends the request once.
 
 Outputs follow core's origin rule: what ``submit`` reports happens inside the
 trigger's dispatch, which its originator commits; what the timer and the
@@ -14,6 +16,7 @@ request task report is committed once at their end (``on_commit``).
 from __future__ import annotations
 
 import asyncio
+import collections
 import datetime as _dt
 import json
 import logging
@@ -77,6 +80,7 @@ class RequestRunner:
         settings: Callable[[], dict],
         counter: DailyCounter,
         clock: Callable[[], float] = time.monotonic,
+        queue_size: int = 0,
     ):
         self._provider_for = provider_for
         self._on_result, self._on_error, self._on_busy = on_result, on_error, on_busy
@@ -87,7 +91,9 @@ class RequestRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
         self._timer: asyncio.TimerHandle | None = None
-        self._pending: Request | None = None
+        # Waiting requests: at most one when the newest wins, up to queue_size in line otherwise
+        self._queue_size = queue_size
+        self._pending: collections.deque[Request] = collections.deque()
         self._last_sent = -float("inf")
         self._backoff_until = -float("inf")
 
@@ -110,18 +116,37 @@ class RequestRunner:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
-        self._pending = None
+        self._pending.clear()
         self._loop = None
+
+    def cancel(self):
+        """Drop the running and the waiting requests; the runner stays started."""
+        was_busy = self.busy
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        self._pending.clear()
+        if was_busy:
+            self._on_busy(False)
 
     def submit(self, req: Request):
         if self._loop is None:
             self._on_error("not running (node is not active)")
             return
-        self._pending = req  # newest wins
+        if self._queue_size:
+            if len(self._pending) >= self._queue_size:
+                self._on_error(f"queue is full ({self._queue_size} requests waiting)")
+                return
+        else:
+            self._pending.clear()  # the newest wins
+        self._pending.append(req)
         self._kick()
 
     def _kick(self):
-        if self._loop is None or self.busy or self._pending is None:
+        if self._loop is None or self.busy or not self._pending:
             return
         s = self._settings()
         now = self._clock()
@@ -135,10 +160,10 @@ class RequestRunner:
                 self._timer = self._loop.call_later(wait, self._on_timer)
             return
         if self.counter.count >= int(s["max_requests_per_day"]):
-            self._pending = None
+            self._pending.clear()
             self._on_error(f"daily limit reached ({s['max_requests_per_day']} requests)")
             return
-        req, self._pending = self._pending, None
+        req = self._pending.popleft()
         self.counter.increment()
         self._last_sent = now
         self._on_busy(True)
@@ -163,9 +188,10 @@ class RequestRunner:
             raise
         except RateLimited as e:
             self._backoff_until = self._clock() + (e.retry_after or DEFAULT_BACKOFF)
-            if req.retries_left > 0 and self._pending is None:
+            # In line, the request keeps its turn; when the newest wins, a newer one replaces it
+            if req.retries_left > 0 and (self._queue_size or not self._pending):
                 req.retries_left -= 1
-                self._pending = req
+                self._pending.appendleft(req)
             self._error(req, f"{e} (paused {e.retry_after or DEFAULT_BACKOFF:.0f} s)")
         except asyncio.TimeoutError:
             self._error(req, f"timed out after {req.timeout:.0f} s")

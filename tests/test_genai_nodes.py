@@ -72,7 +72,7 @@ async def settle(seconds=0.05):
 def test_registration_documents_ports():
     registry = NodeRegistry()
     genai_nodes.register_nodes(registry)
-    assert set(registry.node_definitions) == {"LLMDescribeImage", "LLMInterpret"}
+    assert set(registry.node_definitions) == {"LLMDescribeImage", "LLMInterpret", "LLMText", "AgentTask"}
     assert_all_ports_documented(registry)
 
 
