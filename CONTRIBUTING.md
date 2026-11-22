@@ -38,7 +38,12 @@ agreement, contact VIE before submitting.*
 ## Coding guidelines for changes
 
 - Comments and docstrings are written in English.
-- Tests never call a provider: fake the provider or the SDK module.
+- Tests never call a provider or a real agent: fake the provider or the SDK
+  module, and use a script that prints the CLI's stream format as the agent.
+- AgentTask runs the user's CLI as it is. What limits the agent is a
+  mechanism the node sets up (the child's environment, permission rules,
+  the sandbox), never an instruction in a prompt. The child gets no
+  environment value that `pass_env` does not name.
 - Requests start only from a trigger. Pacing, the daily cap and retries
   belong to the runner; providers turn their SDK's own retries and
   continuations off, so one counted request is one call.

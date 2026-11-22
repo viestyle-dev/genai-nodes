@@ -42,6 +42,7 @@ class AgentProcess:
         self._loop, self._on_line, self._on_exit = loop, on_line, on_exit
         self._stop_grace = stop_grace
         self._proc: subprocess.Popen | None = None
+        self.started = ""  # when the child started, as the OS reports it (process_start)
         self._lock = threading.Lock()
         self._stopped = False  # stop() was called: the end is not a failure of the run
         self._silenced = False  # no more callbacks (the node is gone)
@@ -94,6 +95,7 @@ class AgentProcess:
         except OSError as e:
             self._post(self._on_exit, None, f"cannot start {self._argv[0]!r}: {e}", False)
             return
+        self.started = process_start(proc.pid)  # before the first line is posted
 
         threading.Thread(target=self._drain_stderr, args=(proc,), name="agent-stderr", daemon=True).start()
         try:
@@ -181,26 +183,56 @@ def _kill(proc: subprocess.Popen):
         pass
 
 
-def end_leftover(pid: int, marker: str) -> bool:
+def cli_version(command: str, env: dict[str, str], timeout: float = 15.0) -> tuple[str, str]:
+    """What ``command --version`` prints (its first line) and "", or "" and why it gave none.
+
+    Blocks for as long as the CLI takes to answer: call it off the event loop.
+    """
+    try:
+        done = subprocess.run(
+            [command, "--version"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "", f"{command!r} did not answer --version within {timeout:.0f} s"
+    except OSError as e:
+        return "", f"cannot start {command!r}: {e}"
+    lines = done.stdout.strip().splitlines()
+    if done.returncode == 0 and lines:
+        return lines[0].strip(), ""
+    tail = done.stderr.strip().splitlines()[-1] if done.stderr.strip() else ""
+    return "", f"{command!r} --version ended with code {done.returncode}" + (f": {tail}" if tail else "")
+
+
+def process_start(pid: int) -> str:
+    """When process ``pid`` started, as the OS reports it; "" when there is none (always "" on Windows)."""
+    if sys.platform == "win32":
+        return ""
+    try:
+        return subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5.0,
+            env={**os.environ, "LC_ALL": "C"},
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def end_leftover(pid: int, started: str) -> bool:
     """End a child left by an earlier run of the engine, if it is still that child.
 
-    A process id is reused by the OS: the process is ended only when its
-    command line holds ``marker`` (the session id of the run). POSIX only;
-    elsewhere nothing is done and False is returned.
+    A process id is reused by the OS: the process is ended only when it
+    started at ``started`` (what ``process_start`` said when the child was
+    recorded). The command line cannot tell: the CLI replaces its own.
+    It is killed at once, with what it started: nobody reads its output any
+    more, and the run that continues its session must not share it (the CLI
+    was seen to live on for minutes after SIGTERM).
+    POSIX only; elsewhere nothing is done and False is returned.
     """
-    if sys.platform == "win32" or not marker:
+    if not started or process_start(pid) != started:
         return False
     try:
-        command = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5.0,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if marker not in command:
-        return False
-    try:
-        os.killpg(pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGKILL)
     except OSError:
         return False
     return True

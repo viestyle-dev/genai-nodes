@@ -6,8 +6,11 @@ import json
 import os
 import pathlib
 import stat
+import subprocess
 import sys
+import sysconfig
 import time
+import types
 
 import numpy as np
 import pytest
@@ -16,7 +19,7 @@ from nonoha_core import environment
 
 from genai_nodes import providers as prov
 from genai_nodes.agent_nodes import AgentTaskNode, progress_lines
-from genai_nodes.agent_process import end_leftover
+from genai_nodes.agent_process import end_leftover, process_start
 from genai_nodes.nodes import LLMTextNode
 
 TRUE = [np.array([True])]
@@ -176,6 +179,9 @@ FAKE_CLI = r'''#!{python}
 import json, os, signal, sys, time
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("9.9.9 (Fake Agent)")
+    sys.exit(0)
 prompt = sys.stdin.read()
 session = argv[argv.index("--session-id") + 1] if "--session-id" in argv else argv[argv.index("--resume") + 1]
 
@@ -204,7 +210,8 @@ emit({{"type": "assistant", "message": {{"content": [
     {{"type": "text", "text": "Looking at the files."}},
     {{"type": "tool_use", "name": "Read", "input": {{"file_path": "README.md"}}}},
 ]}}}})
-report = {{"argv": argv, "cwd": os.getcwd(), "env": sorted(os.environ), "key": os.environ.get("AGENT_KEY", ""), "prompt": prompt}}
+report = {{"argv": argv, "cwd": os.getcwd(), "env": sorted(os.environ), "key": os.environ.get("AGENT_KEY", ""),
+          "path": os.environ.get("PATH", ""), "prompt": prompt}}
 emit({{"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(report),
       "session_id": session, "total_cost_usd": 0.0123, "num_turns": 2, "duration_ms": 40}})
 '''
@@ -300,10 +307,150 @@ def test_agent_sandbox_settings_and_resume(cli, work):
 
 
 @posix
+def test_agent_directories_in_the_data_folder_and_no_setting_sources(cli, work, tmp_path):
+    data = tmp_path / "graphs" / "g.vng" / "data"
+    (data / "notes").mkdir(parents=True)
+    (tmp_path / "graphs" / "other.vng" / "data" / "rules").mkdir(parents=True)
+    node = make_agent(
+        cli, work, working_directory="${data}/scratch", create_working_directory=True,
+        add_dirs="${data}/notes, ${data}/../../other.vng/data/rules, ${data}/missing, proj",
+        setting_sources="none", sandbox=True, settings=json.dumps({"permissions": {"deny": ["Read(/${data}/jobs/**)"]}}),
+    )
+    graph = types.SimpleNamespace(
+        persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
+    )
+    node.parent_graph = graph
+    got = run_agent(node, "anything", work)
+
+    report = json.loads(got["text"][0])
+    assert pathlib.Path(report["cwd"]) == (data / "scratch").resolve()  # created for the run
+    argv = report["argv"]
+    added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    # A directory that does not exist is left out; the others are resolved
+    assert added == [str((data / "notes").resolve()), str((tmp_path / "graphs" / "other.vng" / "data" / "rules").resolve()), str((work / "proj").resolve())]
+    assert argv[argv.index("--setting-sources") + 1] == ""  # none: not even the user's settings
+    assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"] == [f"Read(/{data.resolve()}/jobs/**)"]
+
+
+@posix
+def test_agent_adds_every_directory_a_pattern_matches(cli, work, tmp_path):
+    graphs = tmp_path / "graphs"
+    data = graphs / "desk.vng" / "data"
+    for folder in ("desk.vng/data/rules", "proj_b.vng/data/notes", "proj_a.vng/data/notes", "proj_a.vng/data/jobs", "_template.vng/data/notes"):
+        (graphs / folder).mkdir(parents=True)
+    (graphs / "proj_c.vng" / "data").mkdir(parents=True)
+    (graphs / "proj_c.vng" / "data" / "notes").write_text("a file, not a folder", encoding="utf-8")
+    (work / "one" / "docs").mkdir(parents=True)
+    node = make_agent(cli, work, add_dirs="${data}/rules, ${data}/../../proj_*.vng/data/notes, */docs, ${data}/../../none_*/x")
+    node.parent_graph = types.SimpleNamespace(
+        persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
+    )
+    argv = json.loads(run_agent(node, "anything", work)["text"][0])["argv"]
+    added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    # What matches and is a directory, in order; what the pattern does not name stays out (jobs, the template)
+    assert added == [
+        str((data / "rules").resolve()),
+        str((graphs / "proj_a.vng" / "data" / "notes").resolve()), str((graphs / "proj_b.vng" / "data" / "notes").resolve()),
+        str((work / "one" / "docs").resolve()),
+    ]
+
+    node = make_agent(cli, work, add_dirs="*/../..")
+    assert "goes up" in run_agent(node, "anything", work)["error"][-1]
+
+
+@posix
+def test_agent_needs_its_working_directory(cli, work):
+    node = make_agent(cli, work, working_directory="not-there")
+    got = run_agent(node, "anything", work)
+    assert got["text"] == [] and "working directory does not exist" in got["error"][-1]
+    node = make_agent(cli, work, working_directory="${data}/x")
+    got = run_agent(node, "anything", work)
+    assert "needs a graph with a data folder" in got["error"][-1]
+
+
+@posix
 def test_agent_refuses_a_directory_outside_the_root(cli, work):
     node = make_agent(cli, work, working_directory="../elsewhere")
     got = run_agent(node, "anything", work)
     assert got["text"] == [] and "outside the folder of WORK_ROOT" in got["error"][-1]
+
+
+@posix
+def test_agent_gets_this_machines_folders_in_front_of_the_path(cli, work, monkeypatch):
+    folder = str(pathlib.Path(cli).parent)
+    # As an engine started through its virtual environment has it: that environment's folder first
+    scripts = sysconfig.get_path("scripts")
+    monkeypatch.setenv("PATH", os.pathsep.join([scripts, "/usr/bin", "/bin"]))
+    engine_path = os.pathsep.join(["/usr/bin", "/bin"]) if sys.prefix != sys.base_prefix else os.environ["PATH"]
+    # No value: the child looks programs up where the engine does, but not in the engine's own environment
+    assert json.loads(run_agent(make_agent(cli, work), "anything", work)["text"][0])["path"] == engine_path
+
+    # The CLI is named, not placed, in the graph: the machine's value says where programs are
+    node = make_agent("fakeagent", work)
+    got = run_agent(node, "anything", work, extra_env={"AGENT_PATH": f"{folder}{os.pathsep}/opt/tools/bin"})
+    report = json.loads(got["text"][0])
+    assert got["error"] == [] and report["prompt"] == "anything"
+    # What the CLI runs is looked up in the same folders, then where the engine looks
+    assert report["path"] == os.pathsep.join([folder, "/opt/tools/bin", engine_path])
+    assert "AGENT_PATH" not in report["env"]  # read by the node: the child gets PATH
+
+    monkeypatch.setenv("HOME", folder)
+    got = run_agent(make_agent("fakeagent", work, path_env="MY_TOOLS"), "anything", work, extra_env={"MY_TOOLS": "~"})
+    assert json.loads(got["text"][0])["path"] == os.pathsep.join([folder, engine_path])
+
+
+@posix
+def test_agent_says_what_to_set_when_the_cli_is_not_found(cli, work):
+    got = run_agent(make_agent("fakeagent", work), "anything", work)
+    assert got["text"] == [] and got["busy"] == []  # refused before a run starts
+    assert "'fakeagent' was not found on the PATH the agent gets" in got["error"][-1]
+    assert "set the environment value AGENT_PATH to the PATH of a terminal" in got["error"][-1]
+
+    got = run_agent(make_agent("fakeagent", work), "anything", work, extra_env={"AGENT_PATH": "/opt/tools/bin"})
+    assert got["text"] == [] and "add its folder to the environment value AGENT_PATH" in got["error"][-1]
+
+    got = run_agent(make_agent("fakeagent", work, path_env=""), "anything", work, extra_env={"AGENT_PATH": str(pathlib.Path(cli).parent)})
+    assert got["text"] == [] and "in 'path_env'" in got["error"][-1]  # no value is read: the name was taken away
+
+
+def check_agent(node, work, extra_env=None):
+    """One 'check'; returns what 'status' said."""
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work), **(extra_env or {})}):
+            node._do_activate()
+            got = {name: collect(port) for name, port in node.outputs.items()}
+            node.inputs["check"].dispatch(TRUE)
+            await until(lambda: got["status"])
+            node._do_finalize()
+            return got
+
+    got = asyncio.run(run())
+    assert got["busy"] == [] and got["error"] == [] and got["session"] == []  # no run was started
+    return json.loads(got["status"][0])
+
+
+@posix
+def test_agent_check_says_whether_the_cli_is_there_without_a_run(cli, work):
+    folder = str(pathlib.Path(cli).parent)
+    assert check_agent(make_agent("fakeagent", work), work, {"AGENT_PATH": folder}) == {
+        "found": True, "command": f"{folder}/fakeagent", "version": "9.9.9 (Fake Agent)",
+    }
+    status = check_agent(make_agent("fakeagent", work), work)
+    assert status["found"] is False and "set the environment value AGENT_PATH" in status["error"]
+
+    # A file that is there but does not answer: found, with why it gave no version
+    broken = pathlib.Path(folder) / "broken"
+    broken.write_text("#!/bin/sh\necho 'no interpreter here' >&2\nexit 127\n", encoding="utf-8")
+    broken.chmod(broken.stat().st_mode | stat.S_IXUSR)
+    status = check_agent(make_agent(str(broken), work), work)
+    assert status["found"] is True and status["version"] == "" and "code 127: no interpreter here" in status["error"]
+
+
+def test_agent_declares_the_value_for_this_machines_folders():
+    assert "AGENT_PATH" in [doc.name for doc in AgentTaskNode.describe({}).env]
+    assert [doc.name for doc in AgentTaskNode.describe({"path_env": "MY_TOOLS", "pass_env": ""}).env] == ["MY_TOOLS"]
+    assert AgentTaskNode.describe({"path_env": "", "pass_env": ""}).env == ()
 
 
 @posix
@@ -358,4 +505,12 @@ def test_progress_lines_are_short_and_single_line():
 
 @posix
 def test_leftover_is_ended_only_when_it_is_that_child():
-    assert end_leftover(os.getpid(), "not-in-my-command-line") is False
+    assert end_leftover(os.getpid(), "") is False
+    assert end_leftover(os.getpid(), "Thu Jan  1 00:00:00 1970") is False  # this pid, but another process
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        started = process_start(child.pid)
+        assert started and end_leftover(child.pid, started) is True
+        assert child.wait(10) != 0
+    finally:
+        child.kill()
