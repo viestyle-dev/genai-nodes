@@ -204,6 +204,46 @@ def cli_version(command: str, env: dict[str, str], timeout: float = 15.0) -> tup
     return "", f"{command!r} --version ended with code {done.returncode}" + (f": {tail}" if tail else "")
 
 
+def listed_servers(text: str) -> list[dict[str, str]]:
+    """The servers in what ``command mcp list`` prints: one ``<name>: <where> - <mark> <state>`` line each.
+
+    The state is the CLI's own words in lower case ("connected", "needs authentication", …).
+    Lines of another shape (the heading, an empty list) are left out.
+    """
+    servers = []
+    for line in text.splitlines():
+        head, dash, state = line.rpartition(" - ")
+        name, colon, _ = head.partition(": ")
+        state = state.strip()
+        while state and not state[0].isalnum():  # the mark in front of the words
+            state = state[1:]
+        if dash and colon and name.strip() and state:
+            servers.append({"name": name.strip(), "state": state.lower()})
+    return servers
+
+
+def cli_mcp_servers(command: str, env: dict[str, str], timeout: float = 60.0) -> tuple[list[dict[str, str]], str]:
+    """The MCP servers the CLI has for the user with the state of each, and "", or [] and why it gave none.
+
+    Runs ``command mcp list`` in the user's home directory, never in a working
+    directory: the CLI starts the servers it lists to see whether they answer.
+    Blocks for as long as that takes: call it off the event loop.
+    """
+    try:
+        done = subprocess.run(
+            [command, "mcp", "list"], cwd=os.path.expanduser("~"),
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return [], f"{command!r} did not list its MCP servers within {timeout:.0f} s"
+    except OSError as e:
+        return [], f"cannot start {command!r}: {e}"
+    if done.returncode != 0:
+        tail = done.stderr.strip().splitlines()[-1] if done.stderr.strip() else ""
+        return [], f"{command!r} mcp list ended with code {done.returncode}" + (f": {tail}" if tail else "")
+    return listed_servers(done.stdout), ""
+
+
 def process_start(pid: int) -> str:
     """When process ``pid`` started, as the OS reports it; "" when there is none (always "" on Windows)."""
     if sys.platform == "win32":

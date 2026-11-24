@@ -100,7 +100,9 @@ is: the plugin does not bundle or modify it. One run is one child process
 `progress`, `usage`, `busy` and `error` report the run. One run at a time: a
 `trigger` during a run is refused, `cancel` stops it (the CLI gets the time of
 `stop_grace_s` to finish its turn). A session id on `session` continues that
-session.
+session. A path on `directory` makes the next run work in that directory
+under `working_directory` (one node, one directory per case); a path that
+leads out of it is refused.
 
 Where programs are on a machine is not part of a graph. The CLI is named
 (`command`, `claude` by default) and looked up on the PATH the agent gets:
@@ -119,19 +121,77 @@ PATH: the `python` of a project the agent works on is not the engine's.
 `check` asks whether the CLI is there without starting a run: `status` answers
 `{"found": true, "command": "<its file>", "version": "<what --version prints>"}`,
 or `found: false` with an `error` that names the value to set. No model is
-called. An app can show it on a settings page.
+called. An app can show it on a settings page. A node that names
+`user_mcp_tools_env` also says `user_mcp_tools` (the rules a run would allow;
+`user_mcp_tools_error` when a run would refuse the value) and answers a second
+time with `servers`: the user's MCP servers as the CLI lists them
+(`claude mcp list`, run in the home directory, which takes seconds), each with
+its state in the CLI's words (`connected`, `needs authentication`, …).
+
+Your own MCP servers are not part of a graph either. They are the connectors
+of the account the CLI is signed in to (Slack, Google Drive, …: what you
+connected at claude.ai) and, when `setting_sources` has `user`, the servers
+of your own configuration (`claude mcp add --scope user`). A graph
+names an environment value (`user_mcp_tools_env`), and you list there which
+of their tools the agent may use, as permission rules:
+
+```text
+mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_search_public,mcp__claude_ai_Google_Drive__search_files
+```
+
+With a value, those servers are connected for the run, the listed tools run
+without asking and every other tool of them is refused. Without one they are
+not connected, as before. What the node does and refuses with a value:
+
+- A rule must start with `mcp__`: the value cannot give the agent a built-in
+  tool such as `Bash`.
+- With a list in `tools`, the CLI's `ToolSearch` is added. Without it every
+  definition of every server goes into each request (measured: about twelve
+  times the cost for the same steps).
+- The CLI is made to wait for the servers before the first request
+  (`MCP_CONNECTION_NONBLOCKING=0`); left alone, a short run ends before they
+  are connected.
+- A server that a rule names and that gives no tools (not authorized, failed,
+  not there) is said once on `progress`.
+- The setting source `project` is refused: a `.mcp.json` in the working
+  directory would be started, and an agent may have written it.
+- A permission mode that runs tools unasked (`bypassPermissions`, `auto`) is
+  refused: the list would no longer be the limit.
+
+With `ask` on, a call that needs permission is not refused but asked about:
+the node sends it on `ask` as `{id, state: "open", tool, input, session, node}`
+and the run waits for `answer` (`{id, allow, message?}`) up to `ask_timeout_s`
+(900 s); then the call is refused and `ask` says `{id, state: "closed", why}`.
+What still waits when the run ends is refused too. How it works: the node
+listens on the loopback address with a token made for the run, and gives the
+CLI a small MCP server of this plugin (`ask_server.py`, the standard library
+only) as its permission prompt tool (`--permission-prompt-tool`). The agent
+itself cannot call that tool. A tool of an MCP server the agent was not given
+(not in `user_mcp_tools_env`, not in `mcp_config_env`) is refused without
+asking. With tools that run commands outside the sandbox, the agent's commands
+can do whatever the user can (another run of the CLI included): asking then
+holds back the agent's own calls, not an agent turned against its owner. Wire `ask` to whatever decides (a policy, a person) and its
+answers back to `answer`; answers to other ids are left alone, so one answer
+wire can go to several nodes.
+
+The connectors exist only for a CLI signed in with a claude.ai subscription,
+not with an API key. Give the tools that read to an agent that has no web tool
+and no shell: what it reads there is written by other people, and a tool that
+reaches the outside would carry it away.
 
 What the agent may do is set on the node, not left to the prompt:
 
 | Property | What it limits |
 | --- | --- |
-| `working_directory_env`, `working_directory`, `add_dirs` | Where the agent works and what else it may read. A path is under the folder an environment value names, absolute, or `${data}/…` (the graph's data folder). An `add_dirs` name with `*` stands for every directory that matches |
+| `working_directory_env`, `working_directory`, `add_dirs` | Where the agent works and what else it may read. A path is under the folder an environment value names, absolute, or `${data}/…` (the graph's data folder). An `add_dirs` name with `*` stands for every directory that matches. A directory that holds the graph's data folder is refused: the agent may write where it works, and could change the graph's data there |
 | `tools`, `allowed_tools`, `permission_mode` | The tools the agent has, and the ones that run without asking. Nobody can answer a question in a run, so what would ask is refused. By default the agent reads inside its directories and changes nothing |
-| `command`, `path_env` | The CLI that runs, by name, and the environment value holding this machine's folders of programs: where the CLI and the agent's commands are looked up |
+| `command`, `path_env` | The CLI that runs, by name, and the environment value holding this machine's folders of programs: where the CLI and the agent's commands are looked up. Only absolute folders are used (a relative one would be looked up where the agent writes) |
 | `pass_env` | The environment values the child gets. Nothing else of the engine's environment (other keys, tokens) is passed |
-| `setting_sources`, `settings` | Which settings files the CLI reads (`none` for none), and settings for the run. Leave `project` and `local` out when agents write the working directory |
-| `sandbox` | The agent's shell commands run in the CLI's sandbox: writes only in the working directory, no network (not even to this machine). A CLI that cannot sandbox does not start. macOS, Linux and WSL2 |
-| `mcp_config_env` | The only MCP servers the run connects to; empty = none |
+| `setting_sources`, `settings` | Which settings files the CLI reads (`none` for none), and settings for the run (`${cwd}`, `${data}`, `${graphs}` stand for those folders; in a permission rule write `/${data}/…`, which becomes the CLI's rule form, `//c/…` on Windows). Leave `project` and `local` out when agents write the working directory |
+| `sandbox` | The agent's shell commands run in the CLI's sandbox: writes only in the working directory, no network (not even to this machine). A CLI that cannot sandbox does not start. macOS, Linux and WSL2. Asked for only when the run has a tool that runs commands, so runs without one also start where there is no sandbox (Windows) |
+| `mcp_config_env` | The MCP servers of this machine the run connects to, e.g. a browser: an environment value holding the path of a configuration file or the JSON itself (`{"mcpServers": …}`); empty, or the value not set = none |
+| `ask`, `ask_timeout_s` | Calls that need permission are asked about on `ask` instead of refused, and wait for `answer` |
+| `user_mcp_tools_env` | The environment value where the user lists the tools of their own MCP servers the agent may use; empty or not set = those servers are not connected |
 | `timeout_s`, `max_budget_usd` | The limits of one run |
 
 - Authentication is the CLI's own. With `ANTHROPIC_API_KEY` in `pass_env` (the

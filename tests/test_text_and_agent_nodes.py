@@ -17,9 +17,10 @@ import pytest
 
 from nonoha_core import environment
 
+from genai_nodes import agent_nodes
 from genai_nodes import providers as prov
-from genai_nodes.agent_nodes import AgentTaskNode, progress_lines
-from genai_nodes.agent_process import end_leftover, process_start
+from genai_nodes.agent_nodes import AgentTaskNode, progress_lines, unusable_servers
+from genai_nodes.agent_process import end_leftover, listed_servers, process_start
 from genai_nodes.nodes import LLMTextNode
 
 TRUE = [np.array([True])]
@@ -182,6 +183,16 @@ argv = sys.argv[1:]
 if argv == ["--version"]:
     print("9.9.9 (Fake Agent)")
     sys.exit(0)
+if argv == ["mcp", "list"]:
+    if os.environ.get("AGENT_KEY") == "no-list":
+        print("not signed in", file=sys.stderr)
+        sys.exit(1)
+    print("Checking MCP server health…\n")
+    print("claude.ai Slack: https://mcp.example/slack - ✔ Connected")
+    print("claude.ai Box: https://mcp.example/box - ! Needs authentication")
+    print("files: npx -y some-server /tmp - ✘ Failed to connect")
+    print("listed from " + os.getcwd(), file=sys.stderr)
+    sys.exit(0)
 prompt = sys.stdin.read()
 session = argv[argv.index("--session-id") + 1] if "--session-id" in argv else argv[argv.index("--resume") + 1]
 
@@ -190,7 +201,9 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 
 
-emit({{"type": "system", "subtype": "init", "session_id": session}})
+emit({{"type": "system", "subtype": "init", "session_id": session, "mcp_servers": [
+    {{"name": "claude.ai Slack", "status": "connected"}}, {{"name": "claude.ai Box", "status": "needs-auth"}},
+]}})
 word = prompt.split()[0] if prompt.split() else ""
 if word == "fail":
     print("something broke", file=sys.stderr)
@@ -202,6 +215,40 @@ if word == "sleep":
         sys.exit(0)
     signal.signal(signal.SIGINT, on_interrupt)
     time.sleep(60)
+if word == "askcall":
+    # Ask the permission prompt tool about a call, as the CLI does: start the server of the config that has it
+    import subprocess
+    tool = prompt.split()[1]
+    configs = []
+    for i, arg in enumerate(argv):
+        if arg == "--mcp-config":
+            j = i + 1
+            while j < len(argv) and not argv[j].startswith("--"):
+                configs.append(argv[j])
+                j += 1
+    server = None
+    for config in configs:
+        servers = (json.loads(config) if config.lstrip().startswith("{{") else json.load(open(config, encoding="utf-8"))).get("mcpServers", {{}})
+        if "nonoha_ask" in servers:
+            server = servers["nonoha_ask"]
+    proc = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={{**os.environ, **server.get("env", {{}})}})
+    proc.stdin.write(json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {{"protocolVersion": "2025-06-18"}}}}) + "\n")
+    proc.stdin.write(json.dumps({{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "ask", "arguments": {{
+        "tool_name": tool, "input": {{"title": "report.md", "parentId": "F1"}}, "tool_use_id": "toolu_1"}}}}}}) + "\n")
+    proc.stdin.flush()
+    answer = None
+    for line in proc.stdout:
+        reply = json.loads(line)
+        if reply.get("id") == 2:
+            answer = json.loads(reply["result"]["content"][0]["text"])
+            break
+    proc.stdin.close()
+    proc.wait()
+    emit({{"type": "result", "subtype": "success", "is_error": False, "result": json.dumps({{"answer": answer, "argv": argv, "configs": configs,
+          "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "")}}),
+          "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
+    sys.exit(0)
 if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
@@ -211,7 +258,7 @@ emit({{"type": "assistant", "message": {{"content": [
     {{"type": "tool_use", "name": "Read", "input": {{"file_path": "README.md"}}}},
 ]}}}})
 report = {{"argv": argv, "cwd": os.getcwd(), "env": sorted(os.environ), "key": os.environ.get("AGENT_KEY", ""),
-          "path": os.environ.get("PATH", ""), "prompt": prompt}}
+          "path": os.environ.get("PATH", ""), "prompt": prompt, "waits": os.environ.get("MCP_CONNECTION_NONBLOCKING", "")}}
 emit({{"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(report),
       "session_id": session, "total_cost_usd": 0.0123, "num_turns": 2, "duration_ms": 40}})
 '''
@@ -241,7 +288,7 @@ def make_agent(cli, work, **props):
     return node
 
 
-def run_agent(node, prompt, work, session="", wait=None, extra_env=None):
+def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None):
     """One run from trigger to the end; returns what each output said."""
 
     async def run():
@@ -251,6 +298,8 @@ def run_agent(node, prompt, work, session="", wait=None, extra_env=None):
             node.inputs["prompt"].dispatch(text(prompt))
             if session:
                 node.inputs["session"].dispatch(text(session))
+            if directory is not None:
+                node.inputs["directory"].dispatch(text(directory))
             node.inputs["trigger"].dispatch(TRUE)
             if wait is not None:
                 await wait(node, got)
@@ -291,19 +340,25 @@ def test_agent_round_trip(cli, work, monkeypatch):
 
 @posix
 def test_agent_sandbox_settings_and_resume(cli, work):
-    settings = {"sandbox": {"network": {"allowedDomains": ["example.org"]}}, "permissions": {"deny": ["Read(${cwd}/secret/**)"]}}
-    node = make_agent(cli, work, sandbox=True, settings=json.dumps(settings), tools="none", allowed_tools="")
+    settings = {"sandbox": {"network": {"allowedDomains": ["example.org"]}}, "permissions": {"deny": ["Read(/${cwd}/secret/**)"]}}
+    node = make_agent(cli, work, sandbox=True, settings=json.dumps(settings), tools="Read,Bash", allowed_tools="")
     got = run_agent(node, "continue", work, session="11111111-2222-3333-4444-555555555555")
 
     argv = json.loads(got["text"][0])["argv"]
     assert argv[argv.index("--resume") + 1] == "11111111-2222-3333-4444-555555555555" and "--session-id" not in argv
-    assert argv[argv.index("--tools") + 1] == "" and "--allowedTools" not in argv
+    assert argv[argv.index("--tools") + 1] == "Read,Bash" and "--allowedTools" not in argv
     passed = json.loads(argv[argv.index("--settings") + 1])
     assert passed["sandbox"] == {
         "enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
         "network": {"allowedDomains": ["example.org"]},
     }
-    assert passed["permissions"]["deny"] == [f"Read({(work / 'proj').resolve()}/secret/**)"]
+    assert passed["permissions"]["deny"] == [f"Read(/{(work / 'proj').resolve()}/secret/**)"]
+
+
+def test_a_rule_names_an_absolute_folder_in_posix_form():
+    assert agent_nodes._rule_path(pathlib.PurePosixPath("/home/a/work/data")) == "//home/a/work/data"
+    # The CLI matches Windows paths in POSIX form, the drive as its letter
+    assert agent_nodes._rule_path(pathlib.PureWindowsPath(r"C:\Users\a\work\data")) == "//c/Users/a/work/data"
 
 
 @posix
@@ -314,7 +369,7 @@ def test_agent_directories_in_the_data_folder_and_no_setting_sources(cli, work, 
     node = make_agent(
         cli, work, working_directory="${data}/scratch", create_working_directory=True,
         add_dirs="${data}/notes, ${data}/../../other.vng/data/rules, ${data}/missing, proj",
-        setting_sources="none", sandbox=True, settings=json.dumps({"permissions": {"deny": ["Read(/${data}/jobs/**)"]}}),
+        setting_sources="none", sandbox=True, settings=json.dumps({"permissions": {"deny": ["Read(/${data}/jobs/**)"], "allow": ["Edit(/${graphs}/*.vng/data/spec/**)"]}}),
     )
     graph = types.SimpleNamespace(
         persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
@@ -329,7 +384,35 @@ def test_agent_directories_in_the_data_folder_and_no_setting_sources(cli, work, 
     # A directory that does not exist is left out; the others are resolved
     assert added == [str((data / "notes").resolve()), str((tmp_path / "graphs" / "other.vng" / "data" / "rules").resolve()), str((work / "proj").resolve())]
     assert argv[argv.index("--setting-sources") + 1] == ""  # none: not even the user's settings
-    assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"] == [f"Read(/{data.resolve()}/jobs/**)"]
+    permissions = json.loads(argv[argv.index("--settings") + 1])["permissions"]
+    assert permissions["deny"] == [f"Read(/{data.resolve()}/jobs/**)"]
+    assert permissions["allow"] == [f"Edit(/{(tmp_path / 'graphs').resolve()}/*.vng/data/spec/**)"]
+
+
+@posix
+def test_agent_refuses_a_directory_that_holds_the_graphs_data(cli, tmp_path):
+    flow = tmp_path / "ws" / "flows" / "default.vnf"
+    data = flow / "graphs" / "g.vng" / "data"
+    data.mkdir(parents=True)
+    graph = types.SimpleNamespace(
+        persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
+    )
+
+    def attempt(work, **props):
+        node = make_agent(cli, work, **props)
+        node.parent_graph = graph
+        return run_agent(node, "anything", work)
+
+    # The folder of working directories set to the workspace, and a project named after the flows folder
+    got = attempt(tmp_path / "ws", working_directory="flows")
+    assert got["text"] == [] and "the working directory" in got["error"][-1] and "holds this graph's data folder" in got["error"][-1]
+    got = attempt(tmp_path, working_directory="ws", add_dirs="")
+    assert "holds this graph's data folder" in got["error"][-1]
+    got = attempt(tmp_path / "ws", working_directory="${data}/scratch", create_working_directory=True, add_dirs="${data}/../..")
+    assert "the added directory" in got["error"][-1]
+    # A folder of its own inside the data folder is fine
+    got = attempt(tmp_path / "ws", working_directory="${data}/scratch", create_working_directory=True)
+    assert got["error"] == [] and pathlib.Path(json.loads(got["text"][0])["cwd"]) == (data / "scratch").resolve()
 
 
 @posix
@@ -376,6 +459,273 @@ def test_agent_refuses_a_directory_outside_the_root(cli, work):
 
 
 @posix
+def test_agent_runs_in_the_directory_the_input_names_under_the_working_directory(cli, work):
+    (work / "proj" / "jobs" / "j1").mkdir(parents=True)
+    node = make_agent(cli, work)
+    got = run_agent(node, "anything", work, directory="jobs/j1")
+    assert pathlib.Path(json.loads(got["text"][0])["cwd"]) == (work / "proj" / "jobs" / "j1").resolve()
+    # An empty name is the working directory itself again
+    got = run_agent(node, "anything", work, directory="")
+    assert pathlib.Path(json.loads(got["text"][0])["cwd"]) == (work / "proj").resolve()
+
+    for outside in ("../elsewhere", "/etc", "jobs/../../proj2"):
+        got = run_agent(make_agent(cli, work), "anything", work, directory=outside)
+        assert got["text"] == [] and "is outside the working directory" in got["error"][-1]
+    # A link out of the working directory is where it leads
+    (work / "elsewhere").mkdir()
+    (work / "proj" / "link").symlink_to(work / "elsewhere")
+    got = run_agent(make_agent(cli, work), "anything", work, directory="link")
+    assert got["text"] == [] and "is outside the working directory" in got["error"][-1]
+
+    got = run_agent(make_agent(cli, work), "anything", work, directory="jobs/j2")
+    assert "working directory does not exist" in got["error"][-1]
+    got = run_agent(make_agent(cli, work, create_working_directory=True), "anything", work, directory="jobs/j2")
+    assert pathlib.Path(json.loads(got["text"][0])["cwd"]) == (work / "proj" / "jobs" / "j2").resolve()
+
+
+SLACK_READ = "mcp__claude_ai_Slack__slack_read_channel"
+
+
+@posix
+def test_agent_gets_the_users_mcp_tools_the_environment_value_lists(cli, work):
+    node = make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", allowed_tools="Read(//docs/**)", setting_sources="none")
+    got = run_agent(node, "look", work, extra_env={"MY_TOOLS": f"{SLACK_READ}, mcp__claude_ai_Box"})
+    report = json.loads(got["text"][0])
+    argv = report["argv"]
+    # The user's servers are connected, only the listed tools run, definitions load on demand, the CLI waits for the servers
+    assert "--strict-mcp-config" not in argv
+    assert argv[argv.index("--allowedTools") + 1] == f"Read(//docs/**),{SLACK_READ},mcp__claude_ai_Box"
+    assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob,ToolSearch"
+    assert report["waits"] == "0"
+    # A server a rule names that gives no tools is said once, in the CLI's words
+    assert got["progress"][0] == "MCP servers without tools in this run: claude.ai Box (needs-auth)"
+
+    # Without a value nothing changes: the servers stay unconnected, and the progress says why
+    got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="none"), "look", work)
+    report = json.loads(got["text"][0])
+    assert "--strict-mcp-config" in report["argv"] and report["waits"] == ""
+    assert report["argv"][report["argv"].index("--tools") + 1] == "" and "--allowedTools" not in report["argv"]
+    assert got["progress"] == [
+        "No tools of the user's MCP servers in this run: the environment value MY_TOOLS is not set",
+        "Looking at the files.", "Read: README.md",
+    ]
+
+    got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="none"), "look", work, extra_env={"MY_TOOLS": SLACK_READ})
+    assert json.loads(got["text"][0])["argv"][json.loads(got["text"][0])["argv"].index("--tools") + 1] == "ToolSearch"
+
+
+@posix
+def test_agent_refuses_what_would_undo_the_list_of_the_users_mcp_tools(cli, work):
+    def refused(value=SLACK_READ, **props):
+        got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", **props), "look", work, extra_env={"MY_TOOLS": value})
+        assert got["text"] == [] and got["busy"] == []
+        return got["error"][-1]
+
+    # The value is the user's: it cannot give the agent a built-in tool
+    assert "'Bash' is not a tool of an MCP server" in refused(f"{SLACK_READ},Bash")
+    assert "'mcp__' is not a tool of an MCP server" in refused("mcp__")
+    assert "permission_mode 'bypassPermissions' would run others" in refused(permission_mode="bypassPermissions")
+    assert "permission_mode 'auto' would run others" in refused(permission_mode="auto")
+    assert "the working directory's .mcp.json would be started" in refused(setting_sources="user,project")
+
+
+@posix
+def test_an_agent_that_runs_commands_unconfined_reads_the_settings_a_terminal_reads(cli, work):
+    # Its shell runs the working directory's code anyway: the project's settings and servers are
+    # what the CLI's own approval of them says, as in a terminal
+    node = make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="default", sandbox=False, setting_sources="user,project,local")
+    argv = json.loads(run_agent(node, "look", work, extra_env={"MY_TOOLS": SLACK_READ})["text"][0])["argv"]
+    assert argv[argv.index("--setting-sources") + 1] == "user,project,local"
+    assert "--strict-mcp-config" not in argv
+
+    # In the sandbox the same run is confined: the directory's servers would undo it
+    node = make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="default", sandbox=True, setting_sources="user,project,local")
+    got = run_agent(node, "look", work, extra_env={"MY_TOOLS": SLACK_READ})
+    assert "in a confined run: the working directory's .mcp.json would be started" in got["error"][-1]
+
+
+def test_unusable_servers_are_those_the_rules_name_and_the_cli_does_not_connect():
+    event = {"mcp_servers": [
+        {"name": "claude.ai Slack", "status": "connected"}, {"name": "claude.ai Google Drive", "status": "failed"},
+        {"name": "claude.ai Gmail", "status": "needs-auth"}, {"name": "cached", "status": "pending"},
+    ]}
+    rules = ["mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Google_Drive__search_files",
+             "mcp__claude_ai_Google_Drive__read_file_content", "mcp__cached", "mcp__gone__tool"]
+    assert unusable_servers(event, rules) == ["claude.ai Google Drive (failed)", "gone (not there)"]
+    assert unusable_servers({}, ["mcp__a__b"]) == ["a (not there)"]
+
+
+def test_listed_servers_reads_the_clis_list():
+    out = "Checking MCP server health…\n\nclaude.ai Slack: https://x/y - ✔ Connected\nfiles: npx -y s - x: /tmp - ! Needs authentication\nNo servers\n"
+    assert listed_servers(out) == [
+        {"name": "claude.ai Slack", "state": "connected"}, {"name": "files", "state": "needs authentication"},
+    ]
+    assert listed_servers("") == []
+
+
+@posix
+def run_asking(node, prompt, work, answer_with=None, extra_env=None):
+    """One run that asks; ``answer_with(question)`` gives the answer (None: no answer)."""
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-asking-secret", **(extra_env or {})}):
+            node._do_activate()
+            got = {name: collect(port) for name, port in node.outputs.items()}
+            asked = []
+
+            def on_ask(values):
+                question = json.loads(str(values[0][0]))
+                asked.append(question)
+                if question.get("state") == "open" and answer_with is not None:
+                    reply = answer_with(question)
+                    if reply is not None:
+                        node.inputs["answer"].dispatch(text(json.dumps({"id": "someone-else", "allow": True})))  # not this node's
+                        node.inputs["answer"].dispatch(text(json.dumps({"id": question["id"], **reply})))
+
+            node.outputs["ask"].subscribe(id(asked), on_ask)
+            node.inputs["prompt"].dispatch(text(prompt))
+            node.inputs["trigger"].dispatch(TRUE)
+            await until(lambda: got["busy"][-1:] == [False] or (got["error"] and not got["busy"]), seconds=10)
+            node._do_finalize()
+            return got, asked
+
+    return asyncio.run(run())
+
+
+DRIVE_CREATE = "mcp__claude_ai_Google_Drive__create_file"
+
+
+@posix
+def test_agent_asks_about_a_call_that_needs_permission_and_the_answer_decides(cli, work):
+    def make_asking(**props):
+        return make_agent(cli, work, ask=True, user_mcp_tools_env="MY_TOOLS", setting_sources="none", **props)
+
+    tools = {"MY_TOOLS": "mcp__claude_ai_Google_Drive__search_files"}
+    got, asked = run_asking(make_asking(), f"askcall {DRIVE_CREATE}", work, lambda q: {"allow": True}, tools)
+    report = json.loads(got["text"][0])
+    assert report["answer"] == {"behavior": "allow", "updatedInput": {"title": "report.md", "parentId": "F1"}}
+    (question,) = asked
+    assert question["tool"] == DRIVE_CREATE and question["input"] == {"title": "report.md", "parentId": "F1"}
+    assert question["node"] == "a" and question["session"] == got["session"][0]
+    argv = report["argv"]
+    assert argv[argv.index("--permission-prompt-tool") + 1] == "mcp__nonoha_ask__ask"
+    assert argv[argv.index("--disallowedTools") + 1] == "mcp__nonoha_ask__ask"  # the agent cannot call it itself
+    assert report["idle"] == ""  # a question waits less than the CLI's own limit for a local server
+    # The configuration is on the command line, not in a file another agent could rewrite
+    assert any(c.lstrip().startswith("{") and "nonoha_ask" in c for c in report["configs"])
+
+    got, asked = run_asking(make_asking(), f"askcall {DRIVE_CREATE}", work, lambda q: {"allow": False, "message": "Not that folder."}, tools)
+    assert json.loads(got["text"][0])["answer"] == {"behavior": "deny", "message": "Not that folder."}
+
+
+@posix
+def test_agent_refuses_what_nobody_answers_and_tools_of_servers_it_was_not_given(cli, work):
+    tools = {"MY_TOOLS": "mcp__claude_ai_Google_Drive__search_files"}
+    node = make_agent(cli, work, ask=True, ask_timeout_s=0.3, user_mcp_tools_env="MY_TOOLS", setting_sources="none")
+    # (the no-answer refusal says not to retry)
+    got, asked = run_asking(node, f"askcall {DRIVE_CREATE}", work, None, tools)
+    assert json.loads(got["text"][0])["answer"]["behavior"] == "deny"
+    assert [q["state"] for q in asked] == ["open", "closed"] and asked[1]["why"] == "no answer in time"
+
+    # Slack was not given to this agent: refused at once, nobody is asked
+    node = make_agent(cli, work, ask=True, user_mcp_tools_env="MY_TOOLS", setting_sources="none")
+    got, asked = run_asking(node, "askcall mcp__claude_ai_Slack__slack_send_message", work, lambda q: {"allow": True}, tools)
+    answer = json.loads(got["text"][0])["answer"]
+    assert answer["behavior"] == "deny" and "not one this agent was given" in answer["message"] and asked == []
+
+    # A built-in tool is not one to ask about by default: refused by the node, nobody is asked
+    node = make_agent(cli, work, ask=True, setting_sources="none")
+    got, asked = run_asking(node, "askcall Edit", work, lambda q: {"allow": True})
+    answer = json.loads(got["text"][0])["answer"]
+    assert asked == [] and answer["behavior"] == "deny" and "not one this agent may ask about" in answer["message"]
+    # ... unless 'ask_tools' names it
+    node = make_agent(cli, work, ask=True, ask_tools="mcp__*, Edit", setting_sources="none")
+    got, asked = run_asking(node, "askcall Edit", work, lambda q: {"allow": False})
+    assert [q["tool"] for q in asked] == ["Edit"]
+
+
+@posix
+def test_asking_is_refused_where_it_cannot_work(cli, work):
+    got = run_agent(make_agent(cli, work, ask=True, ask_timeout_s=2000.0, timeout_s=1800.0), "look", work)
+    assert got["text"] == [] and "shorter than timeout_s" in got["error"][-1]
+    # Commands outside the sandbox: asked all the same (it holds back the agent's own calls)
+    got = run_agent(make_agent(cli, work, ask=True, tools="Read,Bash", sandbox=False), "look", work)
+    assert got["error"] == []
+
+
+@posix
+def test_the_sandbox_is_asked_for_only_when_commands_run(cli, work):
+    for tools, sandboxed in (("Read,Grep", False), ("none", False), ("Read,Bash", True), ("default", True)):
+        argv = json.loads(run_agent(make_agent(cli, work, tools=tools, sandbox=True), "look", work)["text"][0])["argv"]
+        settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}
+        assert ("sandbox" in settings) is sandboxed, tools
+
+
+@posix
+def test_a_machines_mcp_configuration_is_a_file_or_the_json_itself(cli, work, tmp_path):
+    servers = '{"mcpServers": {"browser": {"command": "npx", "args": ["-y", "some-browser-mcp"]}}}'
+    node = make_agent(cli, work, mcp_config_env="MY_SERVERS")
+    argv = json.loads(run_agent(node, "look", work, extra_env={"MY_SERVERS": servers})["text"][0])["argv"]
+    assert argv[argv.index("--mcp-config") + 1] == servers
+    assert node._given_servers([], servers) == ("browser",)
+    file = tmp_path / "servers.json"
+    file.write_text(servers, encoding="utf-8")
+    assert node._given_servers([], str(file)) == ("browser",)
+
+
+def test_a_forged_answer_is_refused_by_the_server(tmp_path):
+    """Another listener on the address cannot allow a call: the server checks the run's signature."""
+    import socket
+    import threading
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def forge():
+        conn, _ = listener.accept()
+        conn.makefile("r").readline()
+        conn.sendall(b'{"allow": true, "mac": "0000"}\n')
+        conn.close()
+
+    threading.Thread(target=forge, daemon=True).start()
+    server = pathlib.Path(__file__).parents[1] / "genai_nodes" / "ask_server.py"
+    requests = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ask", "arguments": {"tool_name": "Edit", "input": {}, "tool_use_id": "t"}}}),
+    ]) + "\n"
+    proc = subprocess.Popen([sys.executable, "-I", str(server)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "NONOHA_ASK_ADDRESS": f"127.0.0.1:{listener.getsockname()[1]}", "NONOHA_ASK_TOKEN": "tok"})
+    proc.stdin.write(requests)
+    proc.stdin.flush()
+    answer = None
+    for line in proc.stdout:
+        reply = json.loads(line)
+        if reply.get("id") == 2:
+            answer = json.loads(reply["result"]["content"][0]["text"])
+            break
+    proc.stdin.close()
+    proc.wait(timeout=5)
+    listener.close()
+    assert answer["behavior"] == "deny"
+
+
+@posix
+def test_the_machines_mcp_configuration_is_optional_and_its_servers_are_given(cli, work, tmp_path):
+    config = tmp_path / "browser.json"
+    config.write_text(json.dumps({"mcpServers": {"browser": {"command": "/bin/true"}}}), encoding="utf-8")
+    node = make_agent(cli, work, ask=True, mcp_config_env="MY_MCP")
+    got, asked = run_asking(node, "askcall mcp__browser__browser_click", work, lambda q: {"allow": True}, {"MY_MCP": str(config)})
+    report = json.loads(got["text"][0])
+    assert report["answer"]["behavior"] == "allow" and [q["tool"] for q in asked] == ["mcp__browser__browser_click"]
+    assert str(config) in report["configs"]
+
+    # Named but not set on this machine: no such servers, and no error
+    got = run_agent(make_agent(cli, work, mcp_config_env="MY_MCP"), "look", work)
+    assert got["error"] == [] and "--mcp-config" not in json.loads(got["text"][0])["argv"]
+
+
+@posix
 def test_agent_gets_this_machines_folders_in_front_of_the_path(cli, work, monkeypatch):
     folder = str(pathlib.Path(cli).parent)
     # As an engine started through its virtual environment has it: that environment's folder first
@@ -387,7 +737,8 @@ def test_agent_gets_this_machines_folders_in_front_of_the_path(cli, work, monkey
 
     # The CLI is named, not placed, in the graph: the machine's value says where programs are
     node = make_agent("fakeagent", work)
-    got = run_agent(node, "anything", work, extra_env={"AGENT_PATH": f"{folder}{os.pathsep}/opt/tools/bin"})
+    # A relative folder would be looked up from the working directory, where the agent writes: left out
+    got = run_agent(node, "anything", work, extra_env={"AGENT_PATH": os.pathsep.join([folder, "bin", ".", "/opt/tools/bin"])})
     report = json.loads(got["text"][0])
     assert got["error"] == [] and report["prompt"] == "anything"
     # What the CLI runs is looked up in the same folders, then where the engine looks
@@ -413,21 +764,23 @@ def test_agent_says_what_to_set_when_the_cli_is_not_found(cli, work):
     assert got["text"] == [] and "in 'path_env'" in got["error"][-1]  # no value is read: the name was taken away
 
 
-def check_agent(node, work, extra_env=None):
-    """One 'check'; returns what 'status' said."""
+def check_agent(node, work, extra_env=None, answers=1):
+    """One 'check'; returns what 'status' said last, after that many answers."""
 
     async def run():
         with environment.using({"WORK_ROOT": str(work), **(extra_env or {})}):
             node._do_activate()
             got = {name: collect(port) for name, port in node.outputs.items()}
             node.inputs["check"].dispatch(TRUE)
-            await until(lambda: got["status"])
+            await until(lambda: len(got["status"]) >= answers)
+            await asyncio.sleep(0.05)  # nothing more is said
             node._do_finalize()
             return got
 
     got = asyncio.run(run())
     assert got["busy"] == [] and got["error"] == [] and got["session"] == []  # no run was started
-    return json.loads(got["status"][0])
+    assert len(got["status"]) == answers
+    return json.loads(got["status"][-1])
 
 
 @posix
@@ -447,10 +800,29 @@ def test_agent_check_says_whether_the_cli_is_there_without_a_run(cli, work):
     assert status["found"] is True and status["version"] == "" and "code 127: no interpreter here" in status["error"]
 
 
+@posix
+def test_agent_check_lists_the_users_mcp_servers_when_the_node_names_their_tools(cli, work):
+    # Two answers: the CLI at once, then once more with the servers it took the time to list
+    status = check_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS"), work, {"MY_TOOLS": SLACK_READ}, answers=2)
+    assert status["version"] == "9.9.9 (Fake Agent)" and status["user_mcp_tools"] == [SLACK_READ]
+    assert status["servers"] == [
+        {"name": "claude.ai Slack", "state": "connected"}, {"name": "claude.ai Box", "state": "needs authentication"},
+        {"name": "files", "state": "failed to connect"},
+    ]
+    assert "servers" not in check_agent(make_agent(cli, work), work)  # not asked for: the CLI is not made to start servers
+    status = check_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS"), work, {"AGENT_KEY": "no-list"}, answers=2)
+    assert status["found"] is True and "servers" not in status and "code 1: not signed in" in status["servers_error"]
+    assert status["user_mcp_tools"] == []
+    # A value a run would refuse is said, not hidden
+    status = check_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS"), work, {"MY_TOOLS": "Bash"}, answers=2)
+    assert "'Bash' is not a tool of an MCP server" in status["user_mcp_tools_error"] and "user_mcp_tools" not in status
+
+
 def test_agent_declares_the_value_for_this_machines_folders():
     assert "AGENT_PATH" in [doc.name for doc in AgentTaskNode.describe({}).env]
     assert [doc.name for doc in AgentTaskNode.describe({"path_env": "MY_TOOLS", "pass_env": ""}).env] == ["MY_TOOLS"]
     assert AgentTaskNode.describe({"path_env": "", "pass_env": ""}).env == ()
+    assert [doc.name for doc in AgentTaskNode.describe({"path_env": "", "pass_env": "", "user_mcp_tools_env": "MY_TOOLS"}).env] == ["MY_TOOLS"]
 
 
 @posix
@@ -514,3 +886,17 @@ def test_leftover_is_ended_only_when_it_is_that_child():
         assert child.wait(10) != 0
     finally:
         child.kill()
+
+
+def test_settings_placeholders_take_the_rule_form_in_permission_rules():
+    places = {"${data}": pathlib.PureWindowsPath(r"C:\ws\flows\default.vnf\graphs\proj_a.vng\data"), "${cwd}": None}
+    filled = agent_nodes._filled_settings(
+        {"permissions": {"allow": ["Edit(/${data}/plan/**)"], "additionalDirectories": ["${data}"]}, "env": {"DATA": "${data}"}},
+        places,
+    )
+    # A rule names the folder as the CLI's rules do; elsewhere the folder is the Windows path
+    assert filled["permissions"]["allow"] == ["Edit(//c/ws/flows/default.vnf/graphs/proj_a.vng/data/plan/**)"]
+    assert filled["permissions"]["additionalDirectories"] == [r"C:\ws\flows\default.vnf\graphs\proj_a.vng\data"]
+    assert filled["env"] == {"DATA": r"C:\ws\flows\default.vnf\graphs\proj_a.vng\data"}
+    posix = agent_nodes._filled_settings({"permissions": {"deny": ["Read(/${data}/x)"]}}, {"${data}": pathlib.PurePosixPath("/home/a/data")})
+    assert posix["permissions"]["deny"] == ["Read(//home/a/data/x)"]
