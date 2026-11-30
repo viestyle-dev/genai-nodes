@@ -188,11 +188,42 @@ What the agent may do is set on the node, not left to the prompt:
 | `command`, `path_env` | The CLI that runs, by name, and the environment value holding this machine's folders of programs: where the CLI and the agent's commands are looked up. Only absolute folders are used (a relative one would be looked up where the agent writes) |
 | `pass_env` | The environment values the child gets. Nothing else of the engine's environment (other keys, tokens) is passed |
 | `setting_sources`, `settings` | Which settings files the CLI reads (`none` for none), and settings for the run (`${cwd}`, `${data}`, `${graphs}` stand for those folders; in a permission rule write `/${data}/…`, which becomes the CLI's rule form, `//c/…` on Windows). Leave `project` and `local` out when agents write the working directory |
-| `sandbox` | The agent's shell commands run in the CLI's sandbox: writes only in the working directory, no network (not even to this machine). A CLI that cannot sandbox does not start. macOS, Linux and WSL2. Asked for only when the run has a tool that runs commands, so runs without one also start where there is no sandbox (Windows) |
+| `sandbox` | The agent's shell commands run in the CLI's sandbox: writes only in the working directory, no network (not even to this machine). A CLI that cannot sandbox does not start. Checked with this node on macOS (the CLI also sandboxes on Linux and WSL2; recent CLIs describe a sandbox of their own for Windows, not checked here). Asked for only when the run has a tool that runs commands, so runs without one also start where the CLI cannot sandbox |
 | `mcp_config_env` | The MCP servers of this machine the run connects to, e.g. a browser: an environment value holding the path of a configuration file or the JSON itself (`{"mcpServers": …}`); empty, or the value not set = none |
 | `ask`, `ask_timeout_s` | Calls that need permission are asked about on `ask` instead of refused, and wait for `answer` |
 | `user_mcp_tools_env` | The environment value where the user lists the tools of their own MCP servers the agent may use; empty or not set = those servers are not connected |
+| `user_mcp_tools_only` | Of what that value lists, only these tools (full names, comma-separated): a node that needs a few tools of the user's list takes those and no other rule of it (another tool, a pattern with `*`). None of them in the value: the run does not start |
 | `timeout_s`, `max_budget_usd` | The limits of one run |
+| `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |
+
+What a run uses can also come from the graph, run by run: the `options` input
+takes `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}` (JSON).
+Like `prompt` and `session`, the latest value is what the next run uses; `{}`
+goes back to the properties. `fallback_model` is passed as
+`--fallback-model` (the model the CLI turns to when the first one cannot be
+used). A value the node does not take (an effort that is not one of the five,
+a key it does not know) is said on `error`, and the run goes on with the
+properties. `usage` says what ran: `model`, `models` (every model the CLI
+used in the run, for example after a fallback), the `effort`, the tools it
+called (`tools`: `{name: [calls, failures]}`, and `tool_error`: what the last
+failed call said, without the values the node keeps secret), and
+`stopped_by: "budget"` when the run ended at `max_budget_usd`. It is sent when
+the run ends, before `text` or `error`: a node that receives both can tell an
+answer written without its tools (a tool that failed, a connector that needs
+signing in again) from one that used them.
+
+The `dirs` input gives the next runs more folders to use, inside the graph's
+data folder only (a JSON list of paths such as `["inbox/job-1"]`; one that
+does not exist is left out; the latest value holds, `[]` = none). They are
+added as `--add-dir` like `add_dirs`, for one case at a time (for example the
+files given with one job).
+
+The `named_dirs` input gives the next runs folders by name under the folder an
+environment value names (`named_dirs_env`), for example the work folders of the
+projects related to this one (`["lib"]` is `$DESK_WORK_ROOT/lib`). A name is a
+relative path without `..`; one that does not exist, or a link that leads
+outside that folder, is left out; the latest value holds, `[]` = none. With
+`named_dirs_env` empty the input gives nothing.
 
 - Authentication is the CLI's own. With `ANTHROPIC_API_KEY` in `pass_env` (the
   default) and set as an environment value, the run uses that key; otherwise

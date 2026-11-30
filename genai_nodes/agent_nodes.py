@@ -16,6 +16,8 @@ servers the agent may use. Without the value those servers are not connected.
 With ``ask`` on, a call that needs permission is not refused: it is sent on
 the 'ask' output, and the answer that comes back on 'answer' decides it
 (the CLI's permission prompts, through a small MCP server of this plugin).
+An agent with nothing of its own to run (``ask_any_server``) may be asked
+about a tool of any server the CLI has: whoever answers decides each call.
 
 Where programs are on this machine is not in the graph: the environment value
 that ``path_env`` names holds the folders, and they go in front of the PATH
@@ -74,6 +76,31 @@ _NOT_IN_A_TOOL_NAME = re.compile(r"[^A-Za-z0-9_-]")
 _STDIO_IDLE_MS = 1_800_000  # the CLI's default idle limit for a call to a local MCP server
 # Tools that run commands: asking for them is refused when the commands are not in the sandbox
 _COMMAND_TOOLS = ("Bash", "PowerShell")
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what the CLI's --effort takes
+_OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_model")
+
+
+def run_options(raw) -> dict:
+    """The 'options' input as a dict of known keys with checked values; raises ValueError."""
+    value = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
+    if not isinstance(value, dict):
+        raise ValueError("options must be a JSON object")
+    unknown = sorted(set(value) - set(_OPTION_KEYS))
+    if unknown:
+        raise ValueError(f"options: unknown {unknown} (known: {list(_OPTION_KEYS)})")
+    options = {}
+    for key in ("model", "effort", "fallback_model"):
+        if value.get(key):
+            options[key] = str(value[key])
+    if options.get("effort") and options["effort"] not in _EFFORTS:
+        raise ValueError(f"options: effort {options['effort']!r} is not one of {list(_EFFORTS)}")
+    for key in ("max_budget_usd", "timeout_s"):
+        if key in value and value[key] is not None:
+            number = float(value[key])
+            if number < 0 or (key == "timeout_s" and number == 0):
+                raise ValueError(f"options: {key} must be positive")
+            options[key] = number
+    return options
 
 
 def _names(text) -> list[str]:
@@ -90,6 +117,12 @@ def _merged(base: dict, over: dict) -> dict:
         else:
             out[key] = value
     return out
+
+
+def _deny_only(settings: dict) -> bool:
+    """Settings that only refuse (permission deny rules), and nothing else."""
+    permissions = settings.get("permissions") if isinstance(settings.get("permissions"), dict) else {}
+    return set(settings) <= {"permissions"} and set(permissions) <= {"deny"}
 
 
 def _runs_commands(tools: str) -> bool:
@@ -218,12 +251,14 @@ class AgentTaskNode(BaseNode):
             description=(
                 "Runs an agent CLI (Claude Code: the 'claude' command the user installed) on a "
                 "working directory with a prompt and outputs its result. One run at a time: a "
-                "trigger while a run is in progress is refused. The CLI and the commands it runs are looked up "
+                "trigger while a run is in progress is refused, except while a cancelled run stops: then the run "
+                "starts when that one has ended, and the cancelled one gives no usage and no error. The CLI and the commands it runs are looked up "
                 "in the folders of the environment value 'path_env' names, then on the engine's PATH. By default the agent reads files in "
                 "the working directory and 'add_dirs' and changes nothing. The child process gets only the "
                 "environment values named in 'pass_env'; its settings come from 'setting_sources' "
                 "and 'settings', its MCP servers only from 'mcp_config_env' and, of the user's own, the tools the "
-                "environment value 'user_mcp_tools_env' names lists; with 'sandbox' on and a tool that runs commands, its "
+                "environment value 'user_mcp_tools_env' names lists (with 'ask_any_server', every tool of the user's "
+                "servers, each call asked about); with 'sandbox' on and a tool that runs commands, its "
                 "shell commands run in the CLI's sandbox (no network, writes only in the working "
                 "directory) and a CLI that cannot sandbox refuses to start. A working directory or an added "
                 "directory that holds the graph's data folder is refused. Desktop only."
@@ -233,8 +268,15 @@ class AgentTaskNode(BaseNode):
                 "prompt": "The task (the latest one is sent on 'trigger')",
                 "session": "Session id to continue; empty = a new session (a session is continued in the directory it was started in)",
                 "directory": "Directory of the next run, a path under 'working_directory'; empty = 'working_directory' itself",
+                "options": "What the next runs use instead of the properties, as JSON {model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}; the latest value holds ({} = the properties)",
+                "dirs": "Folders the next runs may also use, as a JSON list of paths inside the graph's data folder (e.g. [\"inbox/job-1\"]); one that does not exist is left out; the latest value holds ([] = none)",
+                "named_dirs": (
+                    "Folders the next runs may also use, as a JSON list of names under the folder of 'named_dirs_env' (e.g. "
+                    "[\"other_project\"]); one that does not exist, or leads outside that folder, is left out; the latest value "
+                    "holds ([] = none)"
+                ),
                 "trigger": "Any value: start a run now",
-                "cancel": "Any value: stop the run in progress",
+                "cancel": "Any value: stop the run in progress ('cancelled' goes to 'error', unless a trigger comes before it has ended) and a run asked for meanwhile",
                 "check": "Any value: say on 'status' whether the CLI is there, without a run",
                 "answer": "With 'ask': the answer to a question of 'ask', as JSON {id, allow, message?}; answers to other ids are left alone",
             },
@@ -242,7 +284,12 @@ class AgentTaskNode(BaseNode):
                 "text": "The agent's result",
                 "session": "Session id of the run (sent when the run starts)",
                 "progress": "What the agent is doing, one short line at a time",
-                "usage": "Cost, turns and duration of the run, as JSON",
+                "usage": (
+                    "Cost, turns and duration of the run, the model the CLI ran ('model', and 'models' when it used more), the effort "
+                    "asked for, the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call "
+                    "said), and 'stopped_by': 'budget' when the run reached its cost limit, as JSON. Sent when the run ends, before "
+                    "'text' or 'error'"
+                ),
                 "busy": "True while a run is in progress",
                 "error": "Why the last run gave no result",
                 "ask": (
@@ -290,6 +337,11 @@ class AgentTaskNode(BaseNode):
             "data_type": "str",
             "default_value": "",
         },
+        "named_dirs_env": {
+            "description": "Name of the environment value holding the folder the 'named_dirs' input's names are under; empty = that input gives no folders",
+            "data_type": "str",
+            "default_value": "",
+        },
         "tools": {
             "description": "Built-in tools the agent has: a comma-separated list, 'default' (all) or 'none'",
             "data_type": "str",
@@ -303,6 +355,7 @@ class AgentTaskNode(BaseNode):
         "permission_mode": {"description": "The CLI's permission mode", "data_type": "str", "default_value": "default"},
         "system": {"description": "Instruction appended to the agent's system prompt", "data_type": "str", "default_value": ""},
         "model": {"description": "Model; empty = the CLI's default", "data_type": "str", "default_value": ""},
+        "effort": {"description": "Effort of the model (low, medium, high, xhigh, max); empty = the CLI's default", "data_type": "str", "default_value": ""},
         "max_budget_usd": {"description": "Cost limit of one run in USD; 0 = none", "data_type": "f64", "default_value": 0.0},
         "timeout_s": {"description": "Seconds before a run is stopped", "data_type": "f64", "default_value": 1800.0},
         "stop_grace_s": {
@@ -332,11 +385,32 @@ class AgentTaskNode(BaseNode):
             "data_type": "str",
             "default_value": "",
         },
+        "user_mcp_tools_only": {
+            "description": (
+                "Of the rules the value of 'user_mcp_tools_env' lists, only these are used: full tool names "
+                "('mcp__<server>__<tool>'), comma-separated. A rule of the value that is not one of them (another tool, a "
+                "pattern with '*') is left out. With names here and none of them in the value, a run does not start (error). "
+                "Empty = every rule of the value"
+            ),
+            "data_type": "str",
+            "default_value": "",
+        },
         "ask": {
             "description": (
                 "Ask on 'ask' about every call that needs permission (instead of refusing it), and decide it by 'answer'. "
                 "A tool of an MCP server the agent has not been given (not in 'user_mcp_tools_env', not in the file of "
-                "'mcp_config_env') is refused without asking"
+                "'mcp_config_env') is refused without asking, unless 'ask_any_server'"
+            ),
+            "data_type": "bool",
+            "default_value": False,
+        },
+        "ask_any_server": {
+            "description": (
+                "With 'ask': a tool of any MCP server the CLI has (the account's, and those of 'mcp_config_env') may be asked "
+                "about, not only those of the servers the agent was given; the user's servers are connected and ToolSearch is "
+                "added. For an agent whose every call is decided by whoever answers 'ask' (one exact call): it needs 'tools' "
+                "none, no 'allowed_tools', no 'user_mcp_tools_env', 'setting_sources' none and a permission mode that asks, "
+                "or a run does not start"
             ),
             "data_type": "bool",
             "default_value": False,
@@ -381,6 +455,9 @@ class AgentTaskNode(BaseNode):
         _in(self, "prompt", STR, self._on_prompt)
         _in(self, "session", STR, self._on_session)
         _in(self, "directory", STR, self._on_directory)
+        _in(self, "options", STR, self._on_options)
+        _in(self, "dirs", STR, self._on_dirs)
+        _in(self, "named_dirs", STR, self._on_named_dirs)
         _in(self, "trigger", ANY, self._on_trigger)
         _in(self, "cancel", ANY, self._on_cancel)
         _in(self, "check", ANY, self._on_check)
@@ -390,13 +467,22 @@ class AgentTaskNode(BaseNode):
         self._prompt = ""
         self._session = ""
         self._under = ""  # the 'directory' input: where under the working directory the next run is
+        self._options: dict = {}  # the 'options' input: what the next run uses instead of the properties
+        self._dirs: list[str] = []  # the 'dirs' input: folders inside the data folder the next run may also use
+        self._named: list[str] = []  # the 'named_dirs' input: names under the folder of 'named_dirs_env'
+        self._run_options: dict = {}  # what the run in progress was started with
+        self._run_model = ""  # the model the CLI said it runs (its first event)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._run: AgentProcess | None = None
         self._run_session = ""
         self._result: dict | None = None
         self._reason = ""  # why the run was stopped (timeout, cancel)
+        self._next = False  # a trigger came while the run it cancelled stopped: it starts when that run has ended
         self._secrets: list[str] = []
         self._user_rules: list[str] = []  # the run's allow rules for the user's MCP servers
+        self._tool_names: dict[str, str] = {}  # the run's tool calls: their id -> the tool's name
+        self._tool_counts: dict[str, list[int]] = {}  # the run's tools: name -> [calls, failures]
+        self._tool_error = ""  # what the run's last failed tool call said
         self._pid_recorded = False
         self._timer: asyncio.TimerHandle | None = None
         self._asking: asking.AskChannel | None = None
@@ -410,6 +496,7 @@ class AgentTaskNode(BaseNode):
         self._end_leftover()
 
     def finalize(self):
+        self._next = False
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -432,8 +519,76 @@ class AgentTaskNode(BaseNode):
     def _on_directory(self, values: list[PortValue]):
         self._under = str(values[0][-1])
 
+    def _on_options(self, values: list[PortValue]):
+        try:
+            self._options = run_options(str(values[0][-1]))
+        except ValueError as e:
+            self._options = {}
+            self._error(f"{e}: the next run uses the node's properties")
+
+    def _on_dirs(self, values: list[PortValue]):
+        try:
+            given = json.loads(str(values[0][-1]) or "[]")
+            if not isinstance(given, list) or not all(isinstance(path, str) and path for path in given):
+                raise ValueError("dirs must be a JSON list of paths")
+            for path in given:
+                parts = pathlib.PurePosixPath(path).parts
+                if pathlib.PurePosixPath(path).is_absolute() or ".." in parts or not parts:
+                    raise ValueError(f"dirs: {path!r} is not a path inside the data folder")
+            self._dirs = list(given)
+        except ValueError as e:
+            self._dirs = []
+            self._error(f"{e}: the next run uses no extra folders")
+
+    def _on_named_dirs(self, values: list[PortValue]):
+        try:
+            given = json.loads(str(values[0][-1]) or "[]")
+            if not isinstance(given, list) or not all(isinstance(name, str) and name for name in given):
+                raise ValueError("named_dirs must be a JSON list of names")
+            for name in given:
+                parts = pathlib.PurePosixPath(name).parts
+                if pathlib.PurePosixPath(name).is_absolute() or ".." in parts or not parts or "\\" in name:
+                    raise ValueError(f"named_dirs: {name!r} is not a name under the folder of named_dirs_env")
+            self._named = list(given)
+        except ValueError as e:
+            self._named = []
+            self._error(f"{e}: the next run uses no named folders")
+
+    def _named_dirs(self) -> list[pathlib.Path]:
+        """The 'named_dirs' input's folders that exist, each strictly inside the folder of 'named_dirs_env' (a link
+        that leads outside it is left out)."""
+        env_name = str(self.properties["named_dirs_env"])
+        value = environment.get(env_name) if env_name else None
+        if not value or not self._named:
+            return []
+        root = pathlib.Path(value).expanduser().resolve()
+        found = []
+        for name in self._named:
+            target = (root / name).resolve()
+            if root in target.parents and target.is_dir() and target not in found:
+                found.append(target)
+        return found
+
+    def _given_dirs(self) -> list[pathlib.Path]:
+        """The 'dirs' input's folders that exist, each strictly inside the graph's data folder."""
+        data = self._data_dir()
+        if data is None:
+            return []
+        data = data.resolve()
+        found = []
+        for path in self._dirs:
+            target = (data / path).resolve()
+            if data in target.parents and target.is_dir():
+                found.append(target)
+        return found
+
+    def _option(self, key: str):
+        """What the next run uses: the 'options' input's value, else the property."""
+        return self._options[key] if key in self._options else self.properties.get(key, "")
+
     def _on_cancel(self, values: list[PortValue]):
         if self._run is not None:
+            self._next = False  # a run asked for while this one stops is cancelled with it
             self._reason = "cancelled"
             self._run.stop()
 
@@ -489,8 +644,17 @@ class AgentTaskNode(BaseNode):
             self._error("not running (node is not active)")
             return
         if self._run is not None:
+            if self._reason == "cancelled":
+                # Cancel, then run again (e.g. the same job sent again): the run starts when the cancelled one has
+                # ended, with the prompt, session and options given by then; the cancelled one says nothing more
+                self._next = True
+                return
             self._error("a run is in progress (cancel it first)")
             return
+        self._start()
+
+    def _start(self):
+        """A run with the inputs given so far (from a trigger, or when the cancelled run before it has ended)."""
         if not self._prompt:
             self._error("no prompt received yet")
             return
@@ -503,10 +667,13 @@ class AgentTaskNode(BaseNode):
                 cwd_path.mkdir(parents=True, exist_ok=True)
             cwd = str(cwd_path)
             add_dirs = [str(d) for name in _names(self.properties["add_dirs"]) for d in self._directories(name) if d.is_dir()]
+            add_dirs += [str(d) for d in self._given_dirs() if str(d) not in add_dirs]
+            add_dirs += [str(d) for d in self._named_dirs() if str(d) not in add_dirs]
             for directory in add_dirs:
                 self._require_apart_from_data(pathlib.Path(directory), "the added directory")
             user_rules = self._user_mcp_rules()
-            env, secrets = self._child_env(user_servers=bool(user_rules))
+            any_server = self._any_server()
+            env, secrets = self._child_env(user_servers=bool(user_rules) or any_server)
             command = self._command(env.get("PATH", ""))
             session, resumed = (self._session, True) if self._session else (str(uuid.uuid4()), False)
             machine_mcp = self._machine_mcp_config()
@@ -530,6 +697,7 @@ class AgentTaskNode(BaseNode):
             self._error(str(e))
             return
         self._run_session, self._result, self._reason = session, None, ""
+        self._tool_names, self._tool_counts, self._tool_error = {}, {}, ""
         self._secrets = secrets
         self._user_rules = user_rules
         self._pid_recorded = False
@@ -538,7 +706,8 @@ class AgentTaskNode(BaseNode):
             stop_grace=float(self.properties["stop_grace_s"]),
         )
         self._remember_child(None)
-        self._timer = self._loop.call_later(float(self.properties["timeout_s"]), self._on_timeout)
+        self._run_options, self._run_model = dict(self._options), ""
+        self._timer = self._loop.call_later(float(self._option("timeout_s")), self._on_timeout)
         # Inside the trigger's dispatch: its originator commits these
         self._outs["session"].dispatch(_text(session))
         self._outs["busy"].dispatch([np.array([True])])
@@ -613,6 +782,12 @@ class AgentTaskNode(BaseNode):
         """
         name = str(self.properties["user_mcp_tools_env"])
         rules = _names(environment.get(name) or "") if name else []
+        only = _names(self.properties["user_mcp_tools_only"])
+        if only:
+            # A node that uses named tools only: what else the owner listed is for other nodes
+            rules = [rule for rule in rules if rule in only]
+            if not rules:
+                raise ValueError(f"{name or 'user_mcp_tools_env'} lists none of the tools this node uses: {', '.join(only)}")
         if not rules:
             return []
         for rule in rules:
@@ -711,7 +886,7 @@ class AgentTaskNode(BaseNode):
         tools = str(p["tools"]).strip()
         if tools != "default":
             names = [] if tools == "none" else _names(tools)
-            if user_rules and "ToolSearch" not in names:
+            if (user_rules or p["ask_any_server"]) and "ToolSearch" not in names:
                 # Without it the CLI puts every tool definition of every server into each request
                 names.append("ToolSearch")
             argv += ["--tools", ",".join(names)]
@@ -720,10 +895,17 @@ class AgentTaskNode(BaseNode):
             argv += ["--allowedTools", ",".join(allowed)]
         if p["system"]:
             argv += ["--append-system-prompt", str(p["system"])]
-        if p["model"]:
-            argv += ["--model", str(p["model"])]
-        if float(p["max_budget_usd"]) > 0:
-            argv += ["--max-budget-usd", f"{float(p['max_budget_usd']):g}"]
+        model, effort, budget = str(self._option("model")), str(self._option("effort")), float(self._option("max_budget_usd") or 0)
+        if model:
+            argv += ["--model", model]
+        if effort:
+            if effort not in _EFFORTS:
+                raise ValueError(f"effort {effort!r} is not one of {list(_EFFORTS)}")
+            argv += ["--effort", effort]
+        if budget > 0:
+            argv += ["--max-budget-usd", f"{budget:g}"]
+        if self._options.get("fallback_model"):
+            argv += ["--fallback-model", self._options["fallback_model"]]
         sources = _names(p["setting_sources"])
         if sources:
             argv += ["--setting-sources", "" if sources == ["none"] else ",".join(sources)]
@@ -741,7 +923,7 @@ class AgentTaskNode(BaseNode):
                 "${graphs}": data.resolve().parent.parent if data is not None else None,
             }
             argv += ["--settings", json.dumps(_filled_settings(settings, places), ensure_ascii=False)]
-        if not user_rules:
+        if not user_rules and not p["ask_any_server"]:
             # Only the MCP servers named here, whatever the user's or the directory's files say
             argv.append("--strict-mcp-config")
         if machine_mcp:
@@ -759,9 +941,14 @@ class AgentTaskNode(BaseNode):
             return
         if not isinstance(event, dict):
             return
-        if event.get("type") == "result":
+        kind = event.get("type")
+        if kind == "result":
             self._result = event
             return
+        if kind == "assistant" or kind == "user":
+            self._count_tools(event, kind == "user")
+        if event.get("type") == "system" and event.get("subtype") == "init" and event.get("model"):
+            self._run_model = str(event["model"])
         if self._asking is not None and event.get("type") == "system" and event.get("subtype") == "init":
             self._run_servers = tuple(
                 _NOT_IN_A_TOOL_NAME.sub("_", str(server.get("name") or ""))
@@ -782,6 +969,25 @@ class AgentTaskNode(BaseNode):
                 self._outs["progress"].dispatch(_text(self._masked(text)))
             self._flush()
 
+    def _count_tools(self, event: dict, results: bool):
+        """Count the tool calls of an 'assistant' event, or the failures among the results of a 'user' event."""
+        for block in (event.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if not results and block.get("type") == "tool_use":
+                name = str(block.get("name") or "")
+                self._tool_names[str(block.get("id") or "")] = name
+                self._tool_counts.setdefault(name, [0, 0])[0] += 1
+            elif results and block.get("type") == "tool_result" and block.get("is_error"):
+                name = self._tool_names.get(str(block.get("tool_use_id") or ""))
+                if name is None:
+                    continue
+                self._tool_counts[name][1] += 1
+                said = block.get("content")
+                if isinstance(said, list):
+                    said = " ".join(str(part.get("text") or "") for part in said if isinstance(part, dict))
+                self._tool_error = f"{name}: {_clip(self._masked(str(said or '')))[:200]}"
+
     def _on_exit(self, code: int | None, stderr: str, stopped: bool):
         if self._timer is not None:
             self._timer.cancel()
@@ -791,20 +997,41 @@ class AgentTaskNode(BaseNode):
             self._asking = None
         self._run = None
         self._forget_child()
+        if self._next:
+            # It was cancelled and a run was asked for meanwhile: neither its usage nor its 'cancelled' goes out (the
+            # one who cancelled it asked for the next run), and busy stays true when the next one starts
+            self._next = False
+            self._start()
+            if self._run is None:  # the next run could not start: its error went out
+                self._outs["busy"].dispatch([np.array([False])])
+            self._flush()
+            return
         result = self._result
         if result is not None:
+            # The models that ran, as the CLI says (a fallback or the user's settings may differ from what was asked)
+            ran = [str(name) for name in (result.get("modelUsage") or {})] or ([self._run_model] if self._run_model else [])
             usage = {
                 "session": result.get("session_id") or self._run_session,
                 "cost_usd": result.get("total_cost_usd"),
                 "turns": result.get("num_turns"),
                 "duration_ms": result.get("duration_ms"),
+                "model": self._run_model,
+                "models": ran,
+                "effort": str(self._run_options.get("effort") or self.properties["effort"]),
+                "tools": self._tool_counts,
             }
+            if self._tool_error:
+                usage["tool_error"] = self._tool_error
+            if "budget" in str(result.get("subtype") or ""):
+                usage["stopped_by"] = "budget"  # the run reached its cost limit: trying it again the same way spends it again
             self._outs["usage"].dispatch(_text(json.dumps(usage)))
         if result is not None and not result.get("is_error") and not self._reason:
             self._outs["text"].dispatch(_text(str(result.get("result") or "")))
         else:
             self._error(self._failure(code, stderr, stopped, result))
-        self._outs["busy"].dispatch([np.array([False])])
+        if self._run is None:
+            # Not when the one who got the text or the error started the next run meanwhile: that one is busy
+            self._outs["busy"].dispatch([np.array([False])])
         self._flush()
 
     # -- questions about tool calls (on the event loop) ---------------------------------
@@ -814,10 +1041,32 @@ class AgentTaskNode(BaseNode):
         can do whatever the user can (another run of the CLI included): asking then holds back the
         agent's own calls, not an agent turned against its owner."""
         p = self.properties
-        if float(p["ask_timeout_s"]) >= float(p["timeout_s"]):
+        if float(p["ask_timeout_s"]) >= float(self._option("timeout_s")):
             raise ValueError("ask_timeout_s must be shorter than timeout_s: a question would outlive its run")
         if getattr(sys, "frozen", False):
             raise ValueError("'ask' needs a Python interpreter to run its server; this engine is a built app")
+
+    def _any_server(self) -> bool:
+        """'ask_any_server', where it is sound: an agent with nothing of its own to run, each of whose calls is asked
+        about (whoever answers decides each one). Else the run does not start."""
+        p = self.properties
+        if not p["ask_any_server"]:
+            return False
+        wrong = [
+            what for what, bad in (
+                ("'ask' on", not p["ask"]),
+                ("'tools' none", str(p["tools"]).strip() != "none"),
+                ("no 'allowed_tools'", bool(str(p["allowed_tools"]).strip())),
+                ("no 'user_mcp_tools_env'", bool(str(p["user_mcp_tools_env"]).strip())),
+                ("'setting_sources' none", _names(p["setting_sources"]) != ["none"]),
+                # Settings that allow, hook or start servers would let a call run unasked
+                ("'settings' with nothing but permissions.deny", not _deny_only(_parse_settings(p["settings"]))),
+                (f"a permission mode that asks ({', '.join(_ASKING_MODES)})", str(p["permission_mode"]) not in _ASKING_MODES),
+            ) if bad
+        ]
+        if wrong:
+            raise ValueError(f"ask_any_server needs {', '.join(wrong)}: every call of the agent must be asked about")
+        return True
 
     def _given_servers(self, user_rules: list[str], machine_mcp: str) -> tuple[str, ...]:
         """The MCP servers the agent was given, as their names appear in tool names."""
@@ -834,13 +1083,13 @@ class AgentTaskNode(BaseNode):
     def _decide_now(self, tool: str) -> tuple[bool, str] | None:
         """A question the node answers itself.
 
-        Refused: a call outside 'ask_tools', and a tool of an MCP server the agent was not given.
-        The server is the longest one of the run's servers whose name starts the tool's name (a
-        server's name may hold '__').
+        Refused: a call outside 'ask_tools', and (unless 'ask_any_server') a tool of an MCP server the
+        agent was not given. The server is the longest one of the run's servers whose name starts the
+        tool's name (a server's name may hold '__').
         """
         if not any(fnmatch.fnmatchcase(tool, pattern) for pattern in _names(self.properties["ask_tools"])):
             return False, "This call is not one this agent may ask about: it is refused. Do not retry it."
-        if tool.startswith(_MCP_RULE):
+        if tool.startswith(_MCP_RULE) and not self.properties["ask_any_server"]:
             known = set(self._ask_servers) | set(self._run_servers)
             owners = [key for key in known if tool.startswith(f"{_MCP_RULE}{key}__")]
             if not owners or max(owners, key=len) not in self._ask_servers:
@@ -880,7 +1129,7 @@ class AgentTaskNode(BaseNode):
     def _on_timeout(self):
         self._timer = None
         if self._run is not None:
-            self._reason = f"timed out after {float(self.properties['timeout_s']):.0f} s"
+            self._reason = f"timed out after {float(self._run_options.get('timeout_s') or self.properties['timeout_s']):.0f} s"
             self._run.stop()
 
     def _masked(self, text: str) -> str:
@@ -949,6 +1198,8 @@ class AgentTaskNode(BaseNode):
                 _parse_settings(value)  # refuses what the CLI would not read
             if key in ("timeout_s", "stop_grace_s", "max_budget_usd", "ask_timeout_s") and value < 0:
                 raise ValueError(f"{key} must not be negative")
+            if key == "effort" and value and value not in _EFFORTS:
+                raise ValueError(f"effort must be one of {list(_EFFORTS)} or empty")
             self.properties[key] = value
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)

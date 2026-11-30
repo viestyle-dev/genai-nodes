@@ -148,7 +148,8 @@ class AskChannel:
         for ask_id in list(self._pending):
             if self._settle(ask_id, False, RUN_ENDED) and tell:
                 self._on_closed(ask_id, "the run ended")
+        # The socket is the listening task's until its server takes it (that task closes it when it sees the channel
+        # closed): closing it here, while the loop may watch it, would leave the loop watching a number the next
+        # socket of the process gets (the engine's own server then never accepts)
         if self._server is not None:
             self._server.close()
-        elif self._sock is not None:
-            self._sock.close()

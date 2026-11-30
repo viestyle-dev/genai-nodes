@@ -201,7 +201,7 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 
 
-emit({{"type": "system", "subtype": "init", "session_id": session, "mcp_servers": [
+emit({{"type": "system", "subtype": "init", "session_id": session, "model": argv[argv.index("--model") + 1] if "--model" in argv else "fake-default", "mcp_servers": [
     {{"name": "claude.ai Slack", "status": "connected"}}, {{"name": "claude.ai Box", "status": "needs-auth"}},
 ]}})
 word = prompt.split()[0] if prompt.split() else ""
@@ -249,6 +249,19 @@ if word == "askcall":
           "idle": os.environ.get("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "")}}),
           "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
     sys.exit(0)
+if word == "tools":
+    # Two calls of the user's tools: the first fails (saying the passed key), the second works
+    emit({{"type": "assistant", "message": {{"content": [
+        {{"type": "tool_use", "id": "t1", "name": "mcp__mail__search", "input": {{}}}},
+        {{"type": "tool_use", "id": "t2", "name": "mcp__mail__get", "input": {{}}}},
+    ]}}}})
+    emit({{"type": "user", "message": {{"content": [
+        {{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [{{"type": "text", "text": "needs to be connected " + os.environ.get("AGENT_KEY", "")}}]}},
+        {{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}},
+    ]}}}})
+    emit({{"type": "result", "subtype": "success", "is_error": False, "result": "{{}}",
+          "session_id": session, "total_cost_usd": 0.01, "num_turns": 2, "duration_ms": 5}})
+    sys.exit(0)
 if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
@@ -288,7 +301,7 @@ def make_agent(cli, work, **props):
     return node
 
 
-def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None):
+def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None, options=None, dirs=None, named_dirs=None):
     """One run from trigger to the end; returns what each output said."""
 
     async def run():
@@ -300,6 +313,12 @@ def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directo
                 node.inputs["session"].dispatch(text(session))
             if directory is not None:
                 node.inputs["directory"].dispatch(text(directory))
+            if options is not None:
+                node.inputs["options"].dispatch(text(options if isinstance(options, str) else json.dumps(options)))
+            if dirs is not None:
+                node.inputs["dirs"].dispatch(text(dirs))
+            if named_dirs is not None:
+                node.inputs["named_dirs"].dispatch(text(named_dirs))
             node.inputs["trigger"].dispatch(TRUE)
             if wait is not None:
                 await wait(node, got)
@@ -387,6 +406,51 @@ def test_agent_directories_in_the_data_folder_and_no_setting_sources(cli, work, 
     permissions = json.loads(argv[argv.index("--settings") + 1])["permissions"]
     assert permissions["deny"] == [f"Read(/{data.resolve()}/jobs/**)"]
     assert permissions["allow"] == [f"Edit(/{(tmp_path / 'graphs').resolve()}/*.vng/data/spec/**)"]
+
+
+@posix
+def test_dirs_give_the_next_runs_folders_inside_the_data_folder(cli, work, tmp_path):
+    data = tmp_path / "graphs" / "g.vng" / "data"
+    (data / "inbox" / "job-1").mkdir(parents=True)
+    node = make_agent(cli, work)
+    node.parent_graph = types.SimpleNamespace(
+        persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
+    )
+
+    def added(got):
+        argv = json.loads(got["text"][0])["argv"]
+        return [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+
+    def with_dirs(value):
+        return run_agent(node, "anything", work, dirs=value)
+
+    assert added(with_dirs('["inbox/job-1", "inbox/job-2"]')) == [str((data / "inbox" / "job-1").resolve())]  # one that does not exist is left out
+    assert added(with_dirs("[]")) == []
+    wrong = with_dirs('["../../other.vng/data"]')
+    assert "not a path inside the data folder" in wrong["error"][0] and added(wrong) == []
+
+
+@posix
+def test_named_dirs_give_the_next_runs_folders_under_their_root(cli, work, tmp_path):
+    (work / "lib").mkdir()
+    (work / "lib" / "inner").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (work / "link").symlink_to(outside)
+    node = make_agent(cli, work, named_dirs_env="WORK_ROOT")
+
+    def added(got):
+        argv = json.loads(got["text"][0])["argv"]
+        return [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+
+    # One that does not exist, and a link that leads outside the root, are left out
+    got = run_agent(node, "anything", work, named_dirs='["lib", "gone", "link", "lib/inner"]')
+    assert added(got) == [str((work / "lib").resolve()), str((work / "lib" / "inner").resolve())]
+    wrong = run_agent(node, "anything", work, named_dirs='["../elsewhere"]')
+    assert "not a name under the folder" in wrong["error"][0] and added(wrong) == []
+    # Without a root the input gives nothing
+    plain = make_agent(cli, work)
+    assert added(run_agent(plain, "anything", work, named_dirs='["lib"]')) == []
 
 
 @posix
@@ -512,6 +576,35 @@ def test_agent_gets_the_users_mcp_tools_the_environment_value_lists(cli, work):
 
     got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="none"), "look", work, extra_env={"MY_TOOLS": SLACK_READ})
     assert json.loads(got["text"][0])["argv"][json.loads(got["text"][0])["argv"].index("--tools") + 1] == "ToolSearch"
+
+
+@posix
+def test_agent_uses_only_the_named_tools_of_the_users_list(cli, work):
+    named = f"{SLACK_READ},mcp__claude_ai_Slack__slack_read_thread"
+    node = make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", user_mcp_tools_only=named, tools="none")
+    listed = f"{SLACK_READ}, mcp__claude_ai_Slack__slack_send_message, mcp__claude_ai_Slack__*, mcp__claude_ai_Box"
+    argv = json.loads(run_agent(node, "look", work, extra_env={"MY_TOOLS": listed})["text"][0])["argv"]
+    # What else the owner listed (another tool, a pattern) is for other nodes
+    assert argv[argv.index("--allowedTools") + 1] == SLACK_READ
+
+    # None of the named tools in the value (or no value): the run does not start
+    for value in ("mcp__claude_ai_Box", None):
+        got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", user_mcp_tools_only=named, tools="none"), "look", work,
+                        extra_env={"MY_TOOLS": value} if value else None)
+        assert got["text"] == [] and got["busy"] == []
+        assert "MY_TOOLS lists none of the tools this node uses" in got["error"][-1]
+
+
+@posix
+def test_agent_usage_counts_the_tool_calls_and_their_failures(cli, work):
+    got = run_agent(make_agent(cli, work), "tools", work)
+    usage = json.loads(got["usage"][-1])
+    assert usage["tools"] == {"mcp__mail__search": [1, 1], "mcp__mail__get": [1, 0]}
+    # What the failed call said, without a value the node keeps secret
+    assert usage["tool_error"].startswith("mcp__mail__search: needs to be connected")
+    assert "sk-secret-123" not in usage["tool_error"]
+    # A run without failures says none
+    assert "tool_error" not in json.loads(run_agent(make_agent(cli, work), "look", work)["usage"][-1])
 
 
 @posix
@@ -642,6 +735,38 @@ def test_agent_refuses_what_nobody_answers_and_tools_of_servers_it_was_not_given
     node = make_agent(cli, work, ask=True, ask_tools="mcp__*, Edit", setting_sources="none")
     got, asked = run_asking(node, "askcall Edit", work, lambda q: {"allow": False})
     assert [q["tool"] for q in asked] == ["Edit"]
+
+
+CALLER = {"ask": True, "ask_any_server": True, "tools": "none", "setting_sources": "none", "permission_mode": "default"}
+
+
+@posix
+def test_an_agent_that_asks_about_any_server_has_the_users_servers_and_every_call_asked(cli, work):
+    # Slack was given to nobody: with ask_any_server the question goes to whoever answers, who decides it
+    got, asked = run_asking(make_agent(cli, work, **CALLER), "askcall mcp__claude_ai_Slack__slack_send_message", work, lambda q: {"allow": False})
+    report = json.loads(got["text"][0])
+    assert [q["tool"] for q in asked] == ["mcp__claude_ai_Slack__slack_send_message"]
+    assert report["answer"]["behavior"] == "deny"
+    # The user's servers are connected, the CLI waits for them, definitions load on demand; nothing runs unasked
+    report = json.loads(run_agent(make_agent(cli, work, **CALLER), "look", work)["text"][0])
+    argv = report["argv"]
+    assert "--strict-mcp-config" not in argv and report["waits"] == "0"
+    assert argv[argv.index("--tools") + 1] == "ToolSearch" and "--allowedTools" not in argv
+    # A built-in tool is still not one to ask about
+    got, asked = run_asking(make_agent(cli, work, **CALLER), "askcall Edit", work, lambda q: {"allow": True})
+    assert asked == [] and json.loads(got["text"][0])["answer"]["behavior"] == "deny"
+
+
+@posix
+def test_asking_about_any_server_needs_an_agent_with_nothing_of_its_own(cli, work):
+    for wrong, said in (
+        ({"ask": False}, "'ask' on"), ({"tools": "Read"}, "'tools' none"), ({"allowed_tools": "mcp__x__y"}, "no 'allowed_tools'"),
+        ({"user_mcp_tools_env": "MY_TOOLS"}, "no 'user_mcp_tools_env'"), ({"setting_sources": "user"}, "'setting_sources' none"),
+        ({"permission_mode": "bypassPermissions"}, "a permission mode that asks"),
+        ({"settings": json.dumps({"permissions": {"allow": ["mcp__x__y"]}})}, "'settings' with nothing but permissions.deny"),
+    ):
+        got = run_agent(make_agent(cli, work, **{**CALLER, **wrong}), "look", work)
+        assert got["text"] == [] and "ask_any_server needs" in got["error"][-1] and said in got["error"][-1], wrong
 
 
 @posix
@@ -853,6 +978,55 @@ def test_agent_one_run_at_a_time_and_cancel(cli, work):
 
 
 @posix
+def test_agent_cancel_then_trigger_runs_when_the_cancelled_run_has_ended(cli, work):
+    async def replace(node, got):
+        await until(lambda: got["session"])
+        await asyncio.sleep(0.3)  # the child has installed its signal handler
+        node.inputs["cancel"].dispatch(TRUE)
+        node.inputs["prompt"].dispatch(text("the next one"))
+        node.inputs["trigger"].dispatch(TRUE)  # e.g. the same job sent again: not refused
+        await until(lambda: got["text"])
+
+    node = make_agent(cli, work)
+    got = run_agent(node, "sleep long", work, wait=replace)
+    # The cancelled run says nothing more (no usage, no 'cancelled'); busy stays true until the next one has ended
+    assert got["error"] == [] and [json.loads(t)["prompt"] for t in got["text"]] == ["the next one"]
+    assert len(got["usage"]) == 1 and got["busy"][-1] is False and False not in got["busy"][:-1]
+
+
+@posix
+def test_agent_a_second_cancel_drops_the_run_asked_for(cli, work):
+    async def change_mind(node, got):
+        await until(lambda: got["session"])
+        await asyncio.sleep(0.3)
+        node.inputs["cancel"].dispatch(TRUE)
+        node.inputs["trigger"].dispatch(TRUE)
+        node.inputs["cancel"].dispatch(TRUE)
+
+    node = make_agent(cli, work)
+    got = run_agent(node, "sleep long", work, wait=change_mind)
+    assert got["text"] == [] and got["error"] == ["cancelled"] and got["busy"] == [True, False]
+
+
+@posix
+def test_agent_a_run_started_by_whoever_got_the_text_goes_on_busy(cli, work):
+    node = make_agent(cli, work)
+    asked = []
+
+    def next_run(values):
+        # As a step that hands over the next job while it reads the answer: the next run starts inside the dispatch
+        if not asked:
+            asked.append(True)
+            node.inputs["prompt"].dispatch(text("second"))
+            node.inputs["trigger"].dispatch(TRUE)
+
+    node.outputs["text"].subscribe(id(asked), next_run)
+    got = run_agent(node, "first", work)
+    assert [json.loads(t)["prompt"] for t in got["text"]] == ["first", "second"]
+    assert got["busy"] == [True, True, False] and got["error"] == []
+
+
+@posix
 def test_agent_timeout_stops_the_run(cli, work):
     node = make_agent(cli, work, timeout_s=0.5)
     started = time.monotonic()
@@ -900,3 +1074,57 @@ def test_settings_placeholders_take_the_rule_form_in_permission_rules():
     assert filled["env"] == {"DATA": r"C:\ws\flows\default.vnf\graphs\proj_a.vng\data"}
     posix = agent_nodes._filled_settings({"permissions": {"deny": ["Read(/${data}/x)"]}}, {"${data}": pathlib.PurePosixPath("/home/a/data")})
     assert posix["permissions"]["deny"] == ["Read(//home/a/data/x)"]
+
+
+@posix
+def test_options_choose_the_model_and_effort_of_the_next_runs(cli, work):
+    node = make_agent(cli, work, model="m-prop", effort="low", max_budget_usd=0.5)
+    flag = lambda argv, name: argv[argv.index(name) + 1] if name in argv else None
+    chosen = run_agent(node, "go", work, options={"model": "m-opt", "effort": "high", "max_budget_usd": 2, "fallback_model": "m-fb", "timeout_s": 30})
+    argv = json.loads(chosen["text"][0])["argv"]
+    assert (flag(argv, "--model"), flag(argv, "--effort"), flag(argv, "--max-budget-usd"), flag(argv, "--fallback-model")) == ("m-opt", "high", "2", "m-fb")
+    usage = json.loads(chosen["usage"][0])
+    assert usage["model"] == "m-opt" and usage["models"] == ["m-opt"] and usage["effort"] == "high"
+    # {} is the properties again
+    plain = run_agent(node, "go", work, options={})
+    argv = json.loads(plain["text"][0])["argv"]
+    assert (flag(argv, "--model"), flag(argv, "--effort"), flag(argv, "--max-budget-usd"), flag(argv, "--fallback-model")) == ("m-prop", "low", "0.5", None)
+    # A value the CLI does not take: said, and the properties are used
+    wrong = run_agent(node, "go", work, options={"effort": "huge"})
+    assert "effort 'huge'" in wrong["error"][0]
+    assert flag(json.loads(wrong["text"][0])["argv"], "--effort") == "low"
+    with pytest.raises(ValueError, match="effort"):
+        node.set_properties({"effort": "huge"})
+    # A run stopped at its cost limit says so
+    stopped = run_agent(node, "refuse", work)
+    assert json.loads(stopped["usage"][0])["stopped_by"] == "budget"
+
+
+def test_a_channel_closed_while_its_server_starts_leaves_the_loop_serving_the_next_socket():
+    """A run that ends at once closes its channel while the listening task starts its server: the socket the task
+    holds must not be closed under the loop (the process's next socket would get its number and never be served)."""
+    from genai_nodes.asking import AskChannel
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        for _ in range(3):
+            channel = AskChannel(loop, 5.0, lambda *a: None, lambda *a: None, lambda name: None)
+            channel.start()
+            await asyncio.sleep(0)  # the listening task starts its server
+            channel.close()
+            await asyncio.sleep(0.05)
+
+        async def hello(reader, writer):
+            writer.write(b"hello")
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(hello, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
+        got = await asyncio.wait_for(reader.read(5), 2)
+        writer.close()
+        server.close()
+        return got
+
+    assert asyncio.run(go()) == b"hello"
