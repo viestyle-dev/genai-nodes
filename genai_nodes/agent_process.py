@@ -139,6 +139,16 @@ class AgentProcess:
         _interrupt(proc)
         threading.Thread(target=self._escalate, args=(proc,), name="agent-stop", daemon=True).start()
 
+    def wait_ended(self):
+        """After ``stop``: block until the child has left (it finishes its
+        turn within the grace period, or is ended after it). Returns at once
+        for a run whose child was never started. Not for the event loop's
+        thread."""
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            proc.wait()
+
     def _escalate(self, proc: subprocess.Popen):
         try:
             proc.wait(self._stop_grace)
@@ -259,7 +269,8 @@ def process_start(pid: int) -> str:
 
 
 def end_leftover(pid: int, started: str) -> bool:
-    """End a child left by an earlier run of the engine, if it is still that child.
+    """End a child left by an engine that was killed, if it is still that child.
+    Asks the OS about the process: not for the event loop's thread.
 
     A process id is reused by the OS: the process is ended only when it
     started at ``started`` (what ``process_start`` said when the child was

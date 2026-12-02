@@ -474,6 +474,8 @@ class AgentTaskNode(BaseNode):
         self._run_model = ""  # the model the CLI said it runs (its first event)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._run: AgentProcess | None = None
+        self._ending_run: AgentProcess | None = None  # stopped by finalize(), not known to have left yet
+        self._leftover: threading.Thread | None = None  # ends the child an engine that was killed left behind
         self._run_session = ""
         self._result: dict | None = None
         self._reason = ""  # why the run was stopped (timeout, cancel)
@@ -505,8 +507,19 @@ class AgentTaskNode(BaseNode):
             self._asking = None
         if self._run is not None:
             self._run.stop(silent=True)  # returns at once; the child gets its grace period
-            self._run = None
+            self._ending_run, self._run = self._run, None
         self._loop = None
+
+    async def wait_finalized(self):
+        """The agent's process has left (it finished its turn within
+        ``stop_grace_s``, or was ended after it), and its record is taken
+        back: a node that runs next under this name finds nothing left."""
+        if self._leftover is not None:
+            await asyncio.to_thread(self._leftover.join)
+        if self._ending_run is not None:
+            run, self._ending_run = self._ending_run, None
+            await asyncio.to_thread(run.wait_ended)
+            self._forget_child()
 
     # -- inputs ----------------------------------------------------------------
 
@@ -715,7 +728,9 @@ class AgentTaskNode(BaseNode):
         if tools_env and not user_rules:
             # Said where the run is watched: the agent itself cannot see why it has no such tools
             self._outs["progress"].dispatch(_text(f"No tools of the user's MCP servers in this run: the environment value {tools_env} is not set"))
-        self._run.start()
+        if self._leftover is None:
+            self._run.start()
+        # else: its child is started when what the earlier engine left has been ended (_on_leftover_ended)
 
     # -- the child's command line and environment ---------------------------------
 
@@ -1147,6 +1162,11 @@ class AgentTaskNode(BaseNode):
             self.parent_graph.flush_outputs()
 
     # -- a child left by an engine that was killed ----------------------------------
+    #
+    # Each run's child is recorded in the graph's data folder and taken back
+    # when it has left (the run ended, or the node did: wait_finalized). A
+    # record that is there when the node is activated is of a child nobody
+    # waited for: the engine was killed.
 
     def _leftover_path(self) -> pathlib.Path | None:
         data = self._data_dir()
@@ -1172,6 +1192,9 @@ class AgentTaskNode(BaseNode):
         self._write_leftovers(lambda data: data.pop(self.name, None))
 
     def _end_leftover(self):
+        """End the child the record names, off the event loop (the OS is
+        asked whether it is still that child). A run asked for meanwhile
+        starts its child when that is done."""
         path = self._leftover_path()
         if path is None or not path.exists():
             return
@@ -1181,10 +1204,30 @@ class AgentTaskNode(BaseNode):
             return
         if not entry:
             return
-        pid = entry.get("pid")
-        if isinstance(pid, int) and end_leftover(pid, str(entry.get("started") or "")):
-            logger.warning("%s: ended the agent process an earlier run left behind (pid %s)", self.name, pid)
-        self._forget_child()
+        pid, started = entry.get("pid"), str(entry.get("started") or "")
+        if not isinstance(pid, int):
+            self._forget_child()  # recorded before it had started
+            return
+        loop = self._loop
+
+        def end():
+            ended = end_leftover(pid, started)
+            try:
+                loop.call_soon_threadsafe(self._on_leftover_ended, pid, ended)
+            except RuntimeError:  # the loop is closed: the engine is going down
+                pass
+
+        self._leftover = threading.Thread(target=end, name="agent-leftover", daemon=True)
+        self._leftover.start()
+
+    def _on_leftover_ended(self, pid: int, ended: bool):
+        self._leftover = None
+        if ended:
+            logger.warning("%s: ended the agent process an engine that was killed left behind (pid %s)", self.name, pid)
+        if self._run is not None:
+            self._run.start()  # the run asked for meanwhile: its record took the place of the old one
+        else:
+            self._forget_child()
 
     # -- properties -------------------------------------------------------------
 

@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import sysconfig
+import threading
 import time
 import types
 
@@ -210,6 +211,7 @@ if word == "fail":
     sys.exit(3)
 if word == "sleep":
     def on_interrupt(*_):
+        open("finished_its_turn", "w").close()
         emit({{"type": "result", "subtype": "success", "is_error": False, "result": "interrupted",
               "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
         sys.exit(0)
@@ -1032,6 +1034,134 @@ def test_agent_timeout_stops_the_run(cli, work):
     started = time.monotonic()
     got = run_agent(node, "sleep long", work)
     assert "timed out after" in got["error"][-1] and time.monotonic() - started < 10
+
+
+def in_a_graph_with_data(node, tmp_path) -> pathlib.Path:
+    """Give the node a graph with a data folder; returns where the children's records are kept."""
+    data = tmp_path / "graphs" / "g.vng" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    node.parent_graph = types.SimpleNamespace(
+        persist=types.SimpleNamespace(data_dir_path=data), flush_outputs=lambda: None, notify_node_updated=lambda n: None
+    )
+    return data / agent_nodes._LEFTOVER_FILE
+
+
+def recorded(records: pathlib.Path) -> dict:
+    return json.loads(records.read_text(encoding="utf-8")) if records.exists() else {}
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@posix
+def test_the_node_has_ended_when_its_child_has_left_and_the_one_after_it_finds_nothing_left(cli, work, tmp_path, monkeypatch):
+    """finalize() only tells the child to stop; wait_finalized() returns when it
+    has finished its turn and left. So the node that runs next under the name
+    (the graph was given another definition) ends nothing."""
+    ended_as_leftover: list[int] = []
+    monkeypatch.setattr(agent_nodes, "end_leftover", lambda pid, started: ended_as_leftover.append(pid) or False)
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work)}):
+            node = make_agent(cli, work)
+            records = in_a_graph_with_data(node, tmp_path)
+            node._do_activate()
+            session = collect(node.outputs["session"])
+            node.inputs["prompt"].dispatch(text("sleep long"))
+            node.inputs["trigger"].dispatch(TRUE)
+            await until(lambda: isinstance(recorded(records).get("a", {}).get("pid"), int))
+            pid = recorded(records)["a"]["pid"]
+            await asyncio.sleep(0.3)  # the child has installed its signal handler
+
+            node._do_finalize()
+            at_finalize = (is_running(pid), "a" in recorded(records))
+            await node.wait_finalized()
+            at_end = (is_running(pid), recorded(records), (work / "proj" / "finished_its_turn").exists())
+
+            after = make_agent(cli, work)
+            in_a_graph_with_data(after, tmp_path)
+            after._do_activate()
+            started_to_end_something = after._leftover is not None
+            after._do_finalize()
+            await after.wait_finalized()
+            return bool(session), at_finalize, at_end, started_to_end_something
+
+    ran, at_finalize, at_end, started_to_end_something = asyncio.run(run())
+    assert ran and at_finalize == (True, True)  # finalize did not wait: the child still runs, its record is there
+    assert at_end == (False, {}, True)  # it left by itself, having finished its turn
+    assert not started_to_end_something and ended_as_leftover == []
+
+
+@posix
+def test_a_child_an_engine_that_was_killed_left_is_ended_off_the_event_loop_before_the_next_run(cli, work, tmp_path, monkeypatch):
+    main_thread = threading.current_thread()
+    happened: list[str] = []
+    end_leftover_now = agent_nodes.end_leftover
+
+    def end_slowly(pid, started):
+        happened.append("off the event loop" if threading.current_thread() is not main_thread else "on the event loop")
+        time.sleep(0.3)
+        ended = end_leftover_now(pid, started)
+        happened.append("the left child is ended")
+        return ended
+
+    monkeypatch.setattr(agent_nodes, "end_leftover", end_slowly)
+    left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-secret-123"}):
+            node = make_agent(cli, work)
+            records = in_a_graph_with_data(node, tmp_path)
+            records.write_text(json.dumps({"a": {"pid": left.pid, "started": process_start(left.pid)}}), encoding="utf-8")
+            got = {name: collect(port) for name, port in node.outputs.items()}
+            node.outputs["text"].subscribe(1, lambda values: happened.append("the run's child answered"))
+
+            began = time.monotonic()
+            node._do_activate()
+            node.inputs["prompt"].dispatch(text("anything"))
+            node.inputs["trigger"].dispatch(TRUE)  # asked for at once, as when a graph starts
+            took = time.monotonic() - began
+            at_once = (list(got["busy"]), len(got["session"]))
+            await until(lambda: got["busy"][-1:] == [False])
+            at_end = recorded(records)
+            node._do_finalize()
+            await node.wait_finalized()
+            return took, at_once, got["error"], at_end
+
+    try:
+        took, at_once, errors, at_end = asyncio.run(run())
+        assert left.wait(10) != 0  # ended
+    finally:
+        left.kill()
+    assert took < 0.25  # activate did not wait for the OS
+    assert at_once == ([True], 1) and errors == []  # the run is under way as any other
+    assert happened == ["off the event loop", "the left child is ended", "the run's child answered"]
+    assert at_end == {}
+
+
+@posix
+def test_a_record_of_a_child_that_is_gone_is_taken_back(cli, work, tmp_path):
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+
+    async def run():
+        node = make_agent(cli, work)
+        records = in_a_graph_with_data(node, tmp_path)
+        records.write_text(json.dumps({
+            "a": {"pid": gone.pid, "started": "Thu Jan  1 00:00:00 1970"}, "other": {"pid": None, "started": ""},
+        }), encoding="utf-8")
+        node._do_activate()
+        await until(lambda: "a" not in recorded(records))
+        node._do_finalize()
+        await node.wait_finalized()
+        return recorded(records)
+
+    assert asyncio.run(run()) == {"other": {"pid": None, "started": ""}}  # another node's record is its own
 
 
 def test_agent_needs_its_settings_to_be_an_object():

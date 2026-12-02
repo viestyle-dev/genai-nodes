@@ -99,7 +99,11 @@ is: the plugin does not bundle or modify it. One run is one child process
 (`claude -p`); the prompt goes to its standard input, and `text`, `session`,
 `progress`, `usage`, `busy` and `error` report the run. One run at a time: a
 `trigger` during a run is refused, `cancel` stops it (the CLI gets the time of
-`stop_grace_s` to finish its turn). A session id on `session` continues that
+`stop_grace_s` to finish its turn). When the node is removed or its graph is
+stopped during a run, the CLI is stopped the same way, and the node has
+ended when the CLI has left: an engine that waits for a node's end
+(nonoha-engine 1.3) starts the graph again only then, so two runs never
+share a session. A session id on `session` continues that
 session. A path on `directory` makes the next run work in that directory
 under `working_directory` (one node, one directory per case); a path that
 leads out of it is refused.
