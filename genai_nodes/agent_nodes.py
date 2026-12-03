@@ -59,7 +59,27 @@ _BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_C
 _BASE_ENV_WINDOWS = (
     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "USERPROFILE", "USERNAME",
     "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "TEMP", "TMP",
+    # What tools find each other by (node-gyp finds Visual Studio, PowerShell its modules, the CLI Git Bash)
+    "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PSMODULEPATH", "CLAUDE_CODE_GIT_BASH_PATH",
 )
+def which(command: str, search_path: str) -> str | None:
+    """The program a name stands for on this PATH (absolute folders only), as shutil.which finds it, but never in the
+    current directory: on Windows shutil.which looks there first, and the engine's is the workspace."""
+    folders = os.pathsep.join(part for part in search_path.split(os.pathsep) if part and os.path.isabs(part))
+    if os.path.dirname(command):
+        return shutil.which(command)
+    if sys.platform != "win32":
+        return shutil.which(command, path=folders)
+    extensions = [""] if os.path.splitext(command)[1] else [ext.lower() for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if ext]
+    for folder in folders.split(os.pathsep):
+        for ext in extensions:
+            candidate = os.path.join(folder, command + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 _SANDBOX_SETTINGS = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}
 _PATH_ENV = "AGENT_PATH"
 # The folder of the engine's own virtual environment (None when it runs in none): on the engine's
@@ -873,7 +893,12 @@ class AgentTaskNode(BaseNode):
         refused before a run starts, with what to set.
         """
         command = str(self.properties["command"])
-        found = shutil.which(command, path=search_path)
+        found = which(command, search_path)
+        if found and sys.platform == "win32" and found.lower().endswith((".cmd", ".bat")):
+            # npm's launcher: cmd.exe would run it, cutting the arguments at a newline and reading & | ^ % in them
+            # (the settings, the allowed tools) and at 8191 characters
+            raise ValueError(f"the agent CLI {command!r} is {found}, a cmd.exe launcher (npm's): install the native "
+                             "claude.exe (irm https://claude.ai/install.ps1 | iex in PowerShell)")
         if found is None:
             name = str(self.properties["path_env"])
             if not name:

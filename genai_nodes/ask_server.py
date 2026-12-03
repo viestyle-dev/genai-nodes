@@ -66,6 +66,12 @@ def _answer_of(arguments: dict) -> dict:
 
 
 def main():
+    # The CLI speaks UTF-8; a pipe on Windows is read in the system's code page otherwise (see asking.py)
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     for line in sys.stdin:
         line = line.strip()
         if not line:

@@ -74,8 +74,9 @@ class AgentProcess:
                     return
                 options: dict = {}
                 if sys.platform == "win32":
-                    # Its own group, so that CTRL_BREAK reaches it and not the engine
-                    options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                    # Its own group, so that CTRL_BREAK reaches it and not the engine; no console window of its own (an
+                    # engine an app started has none to share, and each run would open one)
+                    options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
                 else:
                     # Its own session: signals go to the CLI and to what it started
                     options["start_new_session"] = True
@@ -95,6 +96,10 @@ class AgentProcess:
         except OSError as e:
             self._post(self._on_exit, None, f"cannot start {self._argv[0]!r}: {e}", False)
             return
+        if sys.platform == "win32":
+            # What the CLI starts (MCP servers, a dev server, Git Bash) ends with it: a job that ends its processes
+            # when it is ended, or when its last handle closes (the engine's end, even a kill)
+            proc._agent_job = _windows_job(proc)
         self.started = process_start(proc.pid)  # before the first line is posted
 
         threading.Thread(target=self._drain_stderr, args=(proc,), name="agent-stderr", daemon=True).start()
@@ -114,6 +119,8 @@ class AgentProcess:
             logger.warning("agent process: reading failed: %s", e)
             proc.kill()
             code = proc.wait()
+        if sys.platform == "win32":
+            _end_job(proc)  # what the run started and left running ends with it
         self._post(self._on_exit, code, "\n".join(self._stderr), self._stopped)
 
     def _drain_stderr(self, proc: subprocess.Popen):
@@ -176,7 +183,8 @@ def _interrupt(proc: subprocess.Popen):
 def _terminate(proc: subprocess.Popen):
     try:
         if sys.platform == "win32":
-            proc.terminate()
+            if not _end_job(proc):
+                proc.terminate()
         else:
             os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -186,7 +194,8 @@ def _terminate(proc: subprocess.Popen):
 def _kill(proc: subprocess.Popen):
     try:
         if sys.platform == "win32":
-            proc.kill()
+            if not _end_job(proc):
+                proc.kill()
         else:
             os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
@@ -202,6 +211,7 @@ def cli_version(command: str, env: dict[str, str], timeout: float = 15.0) -> tup
         done = subprocess.run(
             [command, "--version"],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         return "", f"{command!r} did not answer --version within {timeout:.0f} s"
@@ -243,6 +253,7 @@ def cli_mcp_servers(command: str, env: dict[str, str], timeout: float = 60.0) ->
         done = subprocess.run(
             [command, "mcp", "list"], cwd=os.path.expanduser("~"),
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         return [], f"{command!r} did not list its MCP servers within {timeout:.0f} s"
@@ -252,6 +263,69 @@ def cli_mcp_servers(command: str, env: dict[str, str], timeout: float = 60.0) ->
         tail = done.stderr.strip().splitlines()[-1] if done.stderr.strip() else ""
         return [], f"{command!r} mcp list ended with code {done.returncode}" + (f": {tail}" if tail else "")
     return listed_servers(done.stdout), ""
+
+
+def _windows_job(proc: subprocess.Popen):
+    """A job object holding the process (and what it starts), ended with it; None when one cannot be made (the
+    process then ends alone, as before). Windows only."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+        class Counters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in ("ReadOps", "WriteOps", "OtherOps", "ReadBytes", "WriteBytes", "OtherBytes")]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", Counters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) or \
+                not kernel32.AssignProcessToJobObject(job, int(proc._handle)):  # 9: JobObjectExtendedLimitInformation
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _end_job(proc: subprocess.Popen) -> bool:
+    """End the process's job, with everything it holds; False when it has none. Windows only."""
+    job = getattr(proc, "_agent_job", None)
+    if not job:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        ended = bool(kernel32.TerminateJobObject(job, 1))
+        kernel32.CloseHandle(job)
+        proc._agent_job = None
+        return ended
+    except (OSError, AttributeError):
+        return False
 
 
 def process_start(pid: int) -> str:
@@ -278,7 +352,8 @@ def end_leftover(pid: int, started: str) -> bool:
     It is killed at once, with what it started: nobody reads its output any
     more, and the run that continues its session must not share it (the CLI
     was seen to live on for minutes after SIGTERM).
-    POSIX only; elsewhere nothing is done and False is returned.
+    POSIX only; elsewhere nothing is done and False is returned (on Windows, the job each run is in ends what is
+    left when the engine ends: _windows_job).
     """
     if not started or process_start(pid) != started:
         return False

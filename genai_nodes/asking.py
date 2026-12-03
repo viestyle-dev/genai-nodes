@@ -72,7 +72,9 @@ class AskChannel:
         port = sock.getsockname()[1]
         config = {"mcpServers": {SERVER: {
             "command": sys.executable,
-            "args": ["-I", _SERVER_SCRIPT],
+            # UTF-8 whatever the system's code page (a Windows pipe is read in cp932 or cp1252 otherwise, and -I
+            # ignores PYTHONUTF8): the CLI sends UTF-8, and an input read otherwise is never the one decided
+            "args": ["-X", "utf8", "-I", _SERVER_SCRIPT],
             "env": {"NONOHA_ASK_ADDRESS": f"127.0.0.1:{port}", "NONOHA_ASK_TOKEN": self._token},
         }}}
         self._loop.create_task(self._listen(sock))
