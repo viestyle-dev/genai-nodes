@@ -22,9 +22,18 @@ the engine process (ONNX, PyTorch, llama.cpp bindings) is out of scope.
   and image) and outputs the interpretation. Every top-level
   number/string/boolean field of `schema` becomes an output port `out_<field>`.
 
-Both have `text`, `json`, `busy`, `error` and `usage` outputs. Without a key,
-or when the provider is unreachable, they only report on `error`; the rest of
-the graph keeps running.
+- **LLMText**: sends a text with an instruction and outputs the reply; with
+  `schema`, the reply is JSON and its fields become `out_<field>` ports.
+  Unlike the two nodes above, where a new request replaces a waiting one, every
+  request is answered: requests that arrive while one runs wait in line
+  (`queue_size`); `cancel` drops them.
+- **AgentTask**: runs an agent CLI on a working directory with a prompt and
+  outputs its result (see [Running an agent CLI](#running-an-agent-cli)).
+  Desktop only.
+
+The LLM nodes have `text`, `json`, `busy`, `error` and `usage` outputs. Without
+a key, or when the provider is unreachable, they only report on `error`; the
+rest of the graph keeps running.
 
 Every property also has an input port (`@<name>`, for example `@send_images`), so another node's output can set it.
 
@@ -83,6 +92,154 @@ To use different keys within one workspace, give each node its own name in
   interaction for later retrieval.
 - Keys never appear in outputs, errors or logs: error texts are masked.
 
+## Running an agent CLI
+
+AgentTask starts the `claude` command (Claude Code) that you installed, as it
+is: the plugin does not bundle or modify it. One run is one child process
+(`claude -p`); the prompt goes to its standard input, and `text`, `session`,
+`progress`, `usage`, `busy` and `error` report the run. One run at a time: a
+`trigger` during a run is refused, `cancel` stops it (the CLI gets the time of
+`stop_grace_s` to finish its turn). When the node is removed or its graph is
+stopped during a run, the CLI is stopped the same way, and the node has
+ended when the CLI has left: an engine that waits for a node's end
+(nonoha-engine 1.3) starts the graph again only then, so two runs never
+share a session. A session id on `session` continues that
+session. A path on `directory` makes the next run work in that directory
+under `working_directory` (one node, one directory per case); a path that
+leads out of it is refused.
+
+Where programs are on a machine is not part of a graph. The CLI is named
+(`command`, `claude` by default) and looked up on the PATH the agent gets:
+the folders an environment value holds (`path_env` names the value,
+`AGENT_PATH` by default), then the engine's PATH. The commands the agent
+runs are looked up on the same PATH. An engine that a desktop app started has
+the PATH of the desktop, not the one of your terminal, so there the value is
+needed: enter what `echo $PATH` prints in a terminal. Without it, neither the
+CLI nor tools such as Node.js, uv or what Homebrew installed are found. A CLI
+that is not found is reported on `error` before a run starts, with the name
+of the value to set.
+
+The folder of the engine's own virtual environment is never on the agent's
+PATH: the `python` of a project the agent works on is not the engine's.
+
+`check` asks whether the CLI is there without starting a run: `status` answers
+`{"found": true, "command": "<its file>", "version": "<what --version prints>"}`,
+or `found: false` with an `error` that names the value to set. No model is
+called. An app can show it on a settings page. A node that names
+`user_mcp_tools_env` also says `user_mcp_tools` (the rules a run would allow;
+`user_mcp_tools_error` when a run would refuse the value) and answers a second
+time with `servers`: the user's MCP servers as the CLI lists them
+(`claude mcp list`, run in the home directory, which takes seconds), each with
+its state in the CLI's words (`connected`, `needs authentication`, …).
+
+Your own MCP servers are not part of a graph either. They are the connectors
+of the account the CLI is signed in to (Slack, Google Drive, …: what you
+connected at claude.ai) and, when `setting_sources` has `user`, the servers
+of your own configuration (`claude mcp add --scope user`). A graph
+names an environment value (`user_mcp_tools_env`), and you list there which
+of their tools the agent may use, as permission rules:
+
+```text
+mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_search_public,mcp__claude_ai_Google_Drive__search_files
+```
+
+With a value, those servers are connected for the run, the listed tools run
+without asking and every other tool of them is refused. Without one they are
+not connected, as before. What the node does and refuses with a value:
+
+- A rule must start with `mcp__`: the value cannot give the agent a built-in
+  tool such as `Bash`.
+- With a list in `tools`, the CLI's `ToolSearch` is added. Without it every
+  definition of every server goes into each request (measured: about twelve
+  times the cost for the same steps).
+- The CLI is made to wait for the servers before the first request
+  (`MCP_CONNECTION_NONBLOCKING=0`); left alone, a short run ends before they
+  are connected.
+- A server that a rule names and that gives no tools (not authorized, failed,
+  not there) is said once on `progress`.
+- The setting source `project` is refused: a `.mcp.json` in the working
+  directory would be started, and an agent may have written it.
+- A permission mode that runs tools unasked (`bypassPermissions`, `auto`) is
+  refused: the list would no longer be the limit.
+
+With `ask` on, a call that needs permission is not refused but asked about:
+the node sends it on `ask` as `{id, state: "open", tool, input, session, node}`
+and the run waits for `answer` (`{id, allow, message?}`) up to `ask_timeout_s`
+(300 s by default); then the call is refused and `ask` says `{id, state: "closed", why}`.
+What still waits when the run ends is refused too. How it works: the node
+listens on the loopback address with a token made for the run, and gives the
+CLI a small MCP server of this plugin (`ask_server.py`, the standard library
+only) as its permission prompt tool (`--permission-prompt-tool`). The agent
+itself cannot call that tool. A tool of an MCP server the agent was not given
+(not in `user_mcp_tools_env`, not in `mcp_config_env`) is refused without
+asking. With tools that run commands outside the sandbox, the agent's commands
+can do whatever the user can (another run of the CLI included): asking then
+holds back the agent's own calls, not an agent turned against its owner. Wire `ask` to whatever decides (a policy, a person) and its
+answers back to `answer`; answers to other ids are left alone, so one answer
+wire can go to several nodes.
+
+The connectors exist only for a CLI signed in with a claude.ai subscription,
+not with an API key. Give the tools that read to an agent that has no web tool
+and no shell: what it reads there is written by other people, and a tool that
+reaches the outside would carry it away.
+
+What the agent may do is set on the node, not left to the prompt:
+
+| Property | What it limits |
+| --- | --- |
+| `working_directory_env`, `working_directory`, `add_dirs` | Where the agent works and what else it may read. A path is under the folder an environment value names, absolute, or `${data}/…` (the graph's data folder). An `add_dirs` name with `*` stands for every directory that matches. A directory that holds the graph's data folder is refused: the agent may write where it works, and could change the graph's data there |
+| `tools`, `allowed_tools`, `permission_mode` | The tools the agent has, and the ones that run without asking. Nobody can answer a question in a run, so what would ask is refused. By default the agent reads inside its directories and changes nothing |
+| `command`, `path_env` | The CLI that runs, by name, and the environment value holding this machine's folders of programs: where the CLI and the agent's commands are looked up. Only absolute folders are used (a relative one would be looked up where the agent writes) |
+| `pass_env` | The environment values the child gets. Nothing else of the engine's environment (other keys, tokens) is passed |
+| `setting_sources`, `settings` | Which settings files the CLI reads (`none` for none), and settings for the run (`${cwd}`, `${data}`, `${graphs}` stand for those folders; in a permission rule write `/${data}/…`, which becomes the CLI's rule form, `//c/…` on Windows). Leave `project` and `local` out when agents write the working directory |
+| `sandbox` | The agent's shell commands run in the CLI's sandbox: writes only in the working directory, no network (not even to this machine). A CLI that cannot sandbox does not start. Checked with this node on macOS (the CLI also sandboxes on Linux and WSL2; recent CLIs describe a sandbox of their own for Windows, not checked here). Asked for only when the run has a tool that runs commands, so runs without one also start where the CLI cannot sandbox |
+| `mcp_config_env` | The MCP servers of this machine the run connects to, e.g. a browser: an environment value holding the path of a configuration file or the JSON itself (`{"mcpServers": …}`); empty, or the value not set = none |
+| `ask`, `ask_timeout_s` | Calls that need permission are asked about on `ask` instead of refused, and wait for `answer` |
+| `user_mcp_tools_env` | The environment value where the user lists the tools of their own MCP servers the agent may use; empty or not set = those servers are not connected |
+| `user_mcp_tools_only` | Of what that value lists, only these tools (full names, comma-separated): a node that needs a few tools of the user's list takes those and no other rule of it (another tool, a pattern with `*`). None of them in the value: the run does not start |
+| `timeout_s`, `max_budget_usd` | The limits of one run |
+| `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |
+
+What a run uses can also come from the graph, run by run: the `options` input
+takes `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}` (JSON).
+Like `prompt` and `session`, the latest value is what the next run uses; `{}`
+goes back to the properties. `fallback_model` is passed as
+`--fallback-model` (the model the CLI turns to when the first one cannot be
+used). A value the node does not take (an effort that is not one of the five,
+a key it does not know) is said on `error`, and the run goes on with the
+properties. `usage` says what ran: `model`, `models` (every model the CLI
+used in the run, for example after a fallback), the `effort`, the tools it
+called (`tools`: `{name: [calls, failures]}`, and `tool_error`: what the last
+failed call said, without the values the node keeps secret), and
+`stopped_by: "budget"` when the run ended at `max_budget_usd`. It is sent when
+the run ends, before `text` or `error`: a node that receives both can tell an
+answer written without its tools (a tool that failed, a connector that needs
+signing in again) from one that used them.
+
+The `dirs` input gives the next runs more folders to use, inside the graph's
+data folder only (a JSON list of paths such as `["inbox/job-1"]`; one that
+does not exist is left out; the latest value holds, `[]` = none). They are
+added as `--add-dir` like `add_dirs`, for one case at a time (for example the
+files given with one job).
+
+The `named_dirs` input gives the next runs folders by name under the folder an
+environment value names (`named_dirs_env`), for example the work folders of the
+projects related to this one (`["lib"]` is `$DESK_WORK_ROOT/lib`). A name is a
+relative path without `..`; one that does not exist, or a link that leads
+outside that folder, is left out; the latest value holds, `[]` = none. With
+`named_dirs_env` empty the input gives nothing.
+
+- Authentication is the CLI's own. With `ANTHROPIC_API_KEY` in `pass_env` (the
+  default) and set as an environment value, the run uses that key; otherwise
+  the CLI uses its own sign-in. Use an API key for runs that serve other
+  people or run unattended all day: a personal plan is for your own use.
+- The sandbox covers shell commands. Reading and editing tools are limited by
+  the permission rules above; web tools are not limited by the sandbox, so
+  give `WebFetch` only to runs that hold nothing private.
+- A child the engine could not stop (the engine was killed) is ended when the
+  node next starts, before a run continues its session. Not on Windows.
+- `max_budget_usd` needs a CLI that has `--max-budget-usd`.
+
 ## Mobile and embedded hosts
 
 The vendor SDKs are not installed on Android/iOS. An app should not embed a
@@ -127,6 +284,8 @@ it is not a runtime dependency of this package.
 
 - Python >= 3.11
 - nonoha-core >= 1.1 (nonoha-engine core library, provided by the host)
+- AgentTask: the `claude` command (Claude Code), in a folder of the
+  environment value `AGENT_PATH` or on the PATH of the engine
 - httpx2 (OpenRouter)
 - google-genai (Gemini) and anthropic (Claude), except on Android/iOS
 

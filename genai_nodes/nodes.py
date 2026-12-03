@@ -1,4 +1,4 @@
-"""LLMDescribeImage and LLMInterpret nodes."""
+"""LLMDescribeImage, LLMInterpret and LLMText nodes."""
 
 from __future__ import annotations
 
@@ -86,6 +86,10 @@ class _LLMNode(BaseNode):
         _in(self, "trigger", ANY, self._on_trigger)
         self._runner: RequestRunner | None = None
 
+    def _queue_size(self) -> int:
+        """Requests that may wait in line; 0: one waits and the newest wins."""
+        return 0
+
     # -- lifecycle -------------------------------------------------------------
 
     def activate(self):
@@ -102,6 +106,7 @@ class _LLMNode(BaseNode):
             on_commit=self._flush,
             settings=lambda: self.properties,
             counter=DailyCounter(path, self.name, today_utc),
+            queue_size=self._queue_size(),
         )
         loop = asyncio.get_running_loop()
         self._runner.start(loop)
@@ -256,7 +261,48 @@ class LLMDescribeImageNode(_LLMNode):
             self.parent_graph.notify_node_updated(self)
 
 
-class LLMInterpretNode(_LLMNode):
+class _SchemaLLMNode(_LLMNode):
+    """An LLM node whose 'schema' fields become output ports out_<field>."""
+
+    def _init_schema_ports(self):
+        self._field_ports: dict[str, str] = {}  # field -> port name
+        self._apply_schema_ports()
+
+    def _dispatch_fields(self, data):
+        if not isinstance(data, dict):
+            return
+        for field, port_name in self._field_ports.items():
+            if field not in data:
+                continue
+            value = data[field]
+            vtype = self.outputs[port_name].value_type_list[0]
+            try:
+                if vtype.data_type == DataType.Float32:
+                    arr = np.array([float(value)], dtype=np.float32)
+                elif vtype.data_type == DataType.Bool:
+                    arr = np.array([bool(value)])
+                else:
+                    arr = np.array([str(value)])
+            except (TypeError, ValueError):
+                continue
+            self.outputs[port_name].dispatch([arr])
+
+    def _apply_schema_ports(self):
+        fields = _schema_fields(_parse_schema(self.properties["schema"]))
+        wanted = {f"out_{k}": (k, _SCHEMA_PORT_TYPES[t]) for k, t in fields.items()}
+        for field, port_name in list(self._field_ports.items()):
+            if port_name not in wanted or wanted[port_name][1] != self.outputs[port_name].value_type_list[0]:
+                if self.parent_graph is not None:
+                    self.parent_graph.disconnect_all_from_node_output(self.name, port_name)
+                del self.outputs[port_name]
+                del self._field_ports[field]
+        for port_name, (field, vtype) in wanted.items():
+            if port_name not in self.outputs:
+                _out(self, port_name, vtype)
+            self._field_ports[field] = port_name
+
+
+class LLMInterpretNode(_SchemaLLMNode):
     """Ask an LLM to interpret numeric features (optionally with an image)."""
 
     @classmethod
@@ -313,8 +359,7 @@ class LLMInterpretNode(_LLMNode):
         self._features: np.ndarray | None = None
         self._context = ""
         self._image: bytes | None = None
-        self._field_ports: dict[str, str] = {}  # field -> port name
-        self._apply_schema_ports()
+        self._init_schema_ports()
 
     def _on_features(self, values: list[PortValue]):
         x = np.asarray(values[0])
@@ -358,39 +403,6 @@ class LLMInterpretNode(_LLMNode):
             schema=_parse_schema(self.properties["schema"]),
         )
 
-    def _dispatch_fields(self, data):
-        if not isinstance(data, dict):
-            return
-        for field, port_name in self._field_ports.items():
-            if field not in data:
-                continue
-            value = data[field]
-            vtype = self.outputs[port_name].value_type_list[0]
-            try:
-                if vtype.data_type == DataType.Float32:
-                    arr = np.array([float(value)], dtype=np.float32)
-                elif vtype.data_type == DataType.Bool:
-                    arr = np.array([bool(value)])
-                else:
-                    arr = np.array([str(value)])
-            except (TypeError, ValueError):
-                continue
-            self.outputs[port_name].dispatch([arr])
-
-    def _apply_schema_ports(self):
-        fields = _schema_fields(_parse_schema(self.properties["schema"]))
-        wanted = {f"out_{k}": (k, _SCHEMA_PORT_TYPES[t]) for k, t in fields.items()}
-        for field, port_name in list(self._field_ports.items()):
-            if port_name not in wanted or wanted[port_name][1] != self.outputs[port_name].value_type_list[0]:
-                if self.parent_graph is not None:
-                    self.parent_graph.disconnect_all_from_node_output(self.name, port_name)
-                del self.outputs[port_name]
-                del self._field_ports[field]
-        for port_name, (field, vtype) in wanted.items():
-            if port_name not in self.outputs:
-                _out(self, port_name, vtype)
-            self._field_ports[field] = port_name
-
     def set_properties(self, properties: dict[str, PropertyDataType]):
         self._set_common(properties)
         for key in ("prompt", "labels"):
@@ -398,6 +410,100 @@ class LLMInterpretNode(_LLMNode):
                 self.properties[key] = str(properties[key])
         if "send_images" in properties:
             self.properties["send_images"] = bool(properties["send_images"])
+        if "schema" in properties:
+            _parse_schema(str(properties["schema"]), strict=True)
+            self.properties["schema"] = str(properties["schema"])
+            self._apply_schema_ports()
+        if self.parent_graph is not None:
+            self.parent_graph.notify_node_updated(self)
+
+
+_TEXT_NOTE = (
+    " Requests start only on 'trigger'; one runs at a time and the others wait "
+    "in line (up to queue_size), they are spaced by min_interval_s and capped "
+    "per day. The API key is an environment value (see 'env'), read when a "
+    "request is made and never stored in the graph."
+)
+
+
+class LLMTextNode(_SchemaLLMNode):
+    """Send a text to an LLM and output its reply."""
+
+    @classmethod
+    def describe(cls, properties=None):
+        fields = _schema_fields(_parse_schema((properties or {}).get("schema", "")))
+        outputs = {
+            "text": "The model's reply",
+            "json": "Reply parsed as JSON (when 'schema' is set)",
+            "busy": "True while a request is running",
+            "error": "Last error (missing key, rate limit, daily cap, full queue, ...)",
+            "usage": "Token usage of the last request, as JSON",
+        }
+        outputs.update({f"out_{k}": f"Schema field '{k}'" for k in fields})
+        return NodeDoc(
+            description=(
+                "Sends a text to a cloud LLM with an instruction and outputs the "
+                "reply. Each top-level number/string/boolean field of 'schema' "
+                "becomes an output port out_<field>. Every request is answered: "
+                "a request that arrives while another runs waits in line." + _TEXT_NOTE
+            ),
+            category="AI",
+            inputs={
+                "input": "The text to send (the latest one; appended to 'prompt')",
+                "trigger": "Any value: send a request now (subject to pacing)",
+                "cancel": "Any value: drop the running and the waiting requests",
+            },
+            outputs=outputs,
+            env=_env_docs(properties),
+        )
+
+    PROPERTIES = {
+        **COMMON_PROPERTIES,
+        "prompt": {"description": "Instruction; the input text is appended", "data_type": "str", "default_value": ""},
+        "schema": {"description": "JSON Schema of the reply (object); empty = plain text", "data_type": "str", "default_value": ""},
+        "queue_size": {
+            "description": "Requests that may wait while one runs (applies when the node starts)",
+            "data_type": "i32",
+            "default_value": 8,
+        },
+    }
+
+    def __init__(self, name: str):
+        super().__init__(name, "LLMText")
+        _in(self, "input", STR, self._on_input)
+        self._init_llm()
+        _in(self, "cancel", ANY, self._on_cancel)
+        self._input = ""
+        self._init_schema_ports()
+
+    def _queue_size(self) -> int:
+        return max(1, int(self.properties["queue_size"]))
+
+    def _on_input(self, values: list[PortValue]):
+        self._input = str(values[0][-1])
+
+    def _on_cancel(self, values: list[PortValue]):
+        if self._runner is not None:
+            self._runner.cancel()
+
+    def _build_request(self) -> Request | None:
+        prompt = str(self.properties["prompt"])
+        if not prompt and not self._input:
+            self._deliver_error("no input received yet and 'prompt' is empty")
+            return None
+        return Request(
+            prompt="\n\n".join(part for part in (prompt, self._input) if part),
+            api_key="",
+            model="",
+            schema=_parse_schema(self.properties["schema"]),
+        )
+
+    def set_properties(self, properties: dict[str, PropertyDataType]):
+        self._set_common(properties)
+        if "prompt" in properties:
+            self.properties["prompt"] = str(properties["prompt"])
+        if "queue_size" in properties:
+            self.properties["queue_size"] = int(properties["queue_size"])
         if "schema" in properties:
             _parse_schema(str(properties["schema"]), strict=True)
             self.properties["schema"] = str(properties["schema"])
