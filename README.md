@@ -165,7 +165,7 @@ not connected, as before. What the node does and refuses with a value:
 With `ask` on, a call that needs permission is not refused but asked about:
 the node sends it on `ask` as `{id, state: "open", tool, input, session, node}`
 and the run waits for `answer` (`{id, allow, message?}`) up to `ask_timeout_s`
-(900 s); then the call is refused and `ask` says `{id, state: "closed", why}`.
+(300 s by default); then the call is refused and `ask` says `{id, state: "closed", why}`.
 What still waits when the run ends is refused too. How it works: the node
 listens on the loopback address with a token made for the run, and gives the
 CLI a small MCP server of this plugin (`ask_server.py`, the standard library
