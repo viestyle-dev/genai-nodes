@@ -223,6 +223,20 @@ def _clip(text: str) -> str:
     return text if len(text) <= _PROGRESS_CHARS else text[: _PROGRESS_CHARS - 1] + "…"
 
 
+def _limits_said(event: dict) -> dict:
+    """The account's usage limits an event of the CLI states: its 'rate_limit_event' (at the start of a run), or the
+    error of a run the limit refused. {status, resets_at, type, windows: {name: {utilization, resets_at, status}}};
+    {} when the event says nothing of them."""
+    info = event.get("rate_limit_info") if event.get("type") == "rate_limit_event" else (event.get("apiErrorParams") or {}).get("rate_limit_info")
+    if not isinstance(info, dict):
+        return {}
+    windows = {
+        str(name): {"utilization": window.get("utilization"), "resets_at": window.get("resetsAt"), "status": window.get("status")}
+        for name, window in (info.get("unifiedWindows") or {}).items() if isinstance(window, dict)
+    }
+    return {"status": info.get("status"), "resets_at": info.get("resetsAt"), "type": info.get("rateLimitType"), "windows": windows}
+
+
 def progress_lines(event: dict) -> list[str]:
     """What an 'assistant' event of the CLI's stream says, one short line per block."""
     if event.get("type") != "assistant":
@@ -307,8 +321,9 @@ class AgentTaskNode(BaseNode):
                 "usage": (
                     "Cost, turns and duration of the run, the model the CLI ran ('model', and 'models' when it used more), the effort "
                     "asked for, the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call "
-                    "said), and 'stopped_by': 'budget' when the run reached its cost limit, as JSON. Sent when the run ends, before "
-                    "'text' or 'error'"
+                    "said), 'stopped_by': 'budget' when the run reached its cost limit, and 'limits': the account's usage limits as "
+                    "the CLI last said them ({status, resets_at, windows: {five_hour|seven_day: {utilization, resets_at, status}}}), "
+                    "as JSON. Sent when the run ends, before 'text' or 'error'"
                 ),
                 "busy": "True while a run is in progress",
                 "error": "Why the last run gave no result",
@@ -492,6 +507,7 @@ class AgentTaskNode(BaseNode):
         self._named: list[str] = []  # the 'named_dirs' input: names under the folder of 'named_dirs_env'
         self._run_options: dict = {}  # what the run in progress was started with
         self._run_model = ""  # the model the CLI said it runs (its first event)
+        self._run_limits: dict = {}  # the account's usage limits as the CLI last said them in this run
         self._loop: asyncio.AbstractEventLoop | None = None
         self._run: AgentProcess | None = None
         self._ending_run: AgentProcess | None = None  # stopped by finalize(), not known to have left yet
@@ -739,7 +755,7 @@ class AgentTaskNode(BaseNode):
             stop_grace=float(self.properties["stop_grace_s"]),
         )
         self._remember_child(None)
-        self._run_options, self._run_model = dict(self._options), ""
+        self._run_options, self._run_model, self._run_limits = dict(self._options), "", {}
         self._timer = self._loop.call_later(float(self._option("timeout_s")), self._on_timeout)
         # Inside the trigger's dispatch: its originator commits these
         self._outs["session"].dispatch(_text(session))
@@ -987,6 +1003,9 @@ class AgentTaskNode(BaseNode):
             return
         if kind == "assistant" or kind == "user":
             self._count_tools(event, kind == "user")
+        limits = _limits_said(event)
+        if limits:
+            self._run_limits = limits
         if event.get("type") == "system" and event.get("subtype") == "init" and event.get("model"):
             self._run_model = str(event["model"])
         if self._asking is not None and event.get("type") == "system" and event.get("subtype") == "init":
@@ -1062,6 +1081,8 @@ class AgentTaskNode(BaseNode):
             }
             if self._tool_error:
                 usage["tool_error"] = self._tool_error
+            if self._run_limits:
+                usage["limits"] = self._run_limits
             if "budget" in str(result.get("subtype") or ""):
                 usage["stopped_by"] = "budget"  # the run reached its cost limit: trying it again the same way spends it again
             self._outs["usage"].dispatch(_text(json.dumps(usage)))

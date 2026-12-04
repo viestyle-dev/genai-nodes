@@ -264,6 +264,17 @@ if word == "tools":
     emit({{"type": "result", "subtype": "success", "is_error": False, "result": "{{}}",
           "session_id": session, "total_cost_usd": 0.01, "num_turns": 2, "duration_ms": 5}})
     sys.exit(0)
+if word == "limit":
+    # The account's limits at the start of the run, then the limit refuses the run (as the CLI says both)
+    emit({{"type": "rate_limit_event", "rate_limit_info": {{"status": "allowed", "resetsAt": 1700000000, "rateLimitType": "five_hour",
+          "unifiedWindows": {{"five_hour": {{"utilization": 0.99, "resetsAt": 1700000000, "status": "allowed"}},
+                              "seven_day": {{"utilization": 0.4, "resetsAt": 1700500000, "status": "allowed"}}}}}}}})
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "You've hit your 5-hour limit"}}]}},
+          "apiError": "usage_limit_reached", "apiErrorParams": {{"rate_limit_info": {{"status": "rejected", "resetsAt": 1700000000,
+          "rateLimitType": "five_hour"}}}}}})
+    emit({{"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your 5-hour limit",
+          "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
+    sys.exit(1)
 if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
@@ -607,6 +618,25 @@ def test_agent_usage_counts_the_tool_calls_and_their_failures(cli, work):
     assert "sk-secret-123" not in usage["tool_error"]
     # A run without failures says none
     assert "tool_error" not in json.loads(run_agent(make_agent(cli, work), "look", work)["usage"][-1])
+
+
+@posix
+def test_agent_usage_says_the_accounts_limits_as_the_cli_last_said_them(cli, work):
+    got = run_agent(make_agent(cli, work), "limit", work)
+    limits = json.loads(got["usage"][-1])["limits"]
+    # The refusal came last: its status and reset time stand
+    assert limits["status"] == "rejected" and limits["resets_at"] == 1700000000 and limits["type"] == "five_hour"
+    assert "hit your 5-hour limit" in got["error"][-1]
+    # A run whose CLI says nothing of the limits gives none
+    assert "limits" not in json.loads(run_agent(make_agent(cli, work), "look", work)["usage"][-1])
+
+
+def test_the_limits_an_event_states():
+    started = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 5, "rateLimitType": "five_hour",
+               "unifiedWindows": {"five_hour": {"utilization": 0.08, "resetsAt": 5, "status": "allowed"}}}}
+    assert agent_nodes._limits_said(started) == {
+        "status": "allowed", "resets_at": 5, "type": "five_hour", "windows": {"five_hour": {"utilization": 0.08, "resets_at": 5, "status": "allowed"}}}
+    assert agent_nodes._limits_said({"type": "assistant", "message": {}}) == {}
 
 
 @posix
