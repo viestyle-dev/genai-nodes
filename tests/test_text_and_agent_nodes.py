@@ -467,6 +467,34 @@ def test_named_dirs_give_the_next_runs_folders_under_their_root(cli, work, tmp_p
 
 
 @posix
+def test_add_dirs_under_the_named_root_give_every_folder_there(cli, work, tmp_path):
+    (work / "a").mkdir()
+    (work / "b").mkdir()
+    (work / "file.txt").write_text("x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (work / "link").symlink_to(outside)
+
+    def added(got):
+        argv = json.loads(got["text"][0])["argv"]
+        return [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+
+    # Every folder under the root (the fixture's own 'proj' too), never a link that leads outside it, nor a file
+    every = [str(found.resolve()) for found in sorted(work.iterdir()) if found.is_dir() and not found.is_symlink()]
+    assert str((work / "a").resolve()) in every and str((work / "b").resolve()) in every
+    node = make_agent(cli, work, named_dirs_env="WORK_ROOT", add_dirs="${named}/*")
+    assert added(run_agent(node, "anything", work)) == every
+    # A folder also named stays one
+    assert added(run_agent(node, "anything", work, named_dirs='["a"]')) == every
+    # Without a root, nothing (the run still starts)
+    plain = make_agent(cli, work, add_dirs="${named}/*")
+    got = run_agent(plain, "anything", work)
+    assert added(got) == [] and not got["error"]
+    wrong = run_agent(make_agent(cli, work, named_dirs_env="WORK_ROOT", add_dirs="${named}/../x"), "anything", work)
+    assert "goes up" in wrong["error"][0]
+
+
+@posix
 def test_agent_refuses_a_directory_that_holds_the_graphs_data(cli, tmp_path):
     flow = tmp_path / "ws" / "flows" / "default.vnf"
     data = flow / "graphs" / "g.vng" / "data"

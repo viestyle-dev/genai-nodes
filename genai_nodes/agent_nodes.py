@@ -82,6 +82,7 @@ def which(command: str, search_path: str) -> str | None:
 
 _SANDBOX_SETTINGS = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}
 _PATH_ENV = "AGENT_PATH"
+_NAMED_ROOT = "${named}"  # in 'add_dirs': the folder of 'named_dirs_env'
 # The folder of the engine's own virtual environment (None when it runs in none): on the engine's
 # PATH when the engine was started through it, and never the agent's business
 _ENGINE_SCRIPTS = os.path.realpath(sysconfig.get_path("scripts")) if sys.prefix != sys.base_prefix else None
@@ -368,7 +369,7 @@ class AgentTaskNode(BaseNode):
             "default_value": False,
         },
         "add_dirs": {
-            "description": "More directories the agent may use (comma-separated; like 'working_directory'); one that does not exist is left out. A name with '*' stands for every directory that matches (e.g. '${data}/../../proj_*.vng/data/notes')",
+            "description": "More directories the agent may use (comma-separated; like 'working_directory'); one that does not exist is left out. A name with '*' stands for every directory that matches (e.g. '${data}/../../proj_*.vng/data/notes'). '${named}/…' is under the folder of 'named_dirs_env' (e.g. '${named}/*': every folder there; none while that value is not set)",
             "data_type": "str",
             "default_value": "",
         },
@@ -856,6 +857,8 @@ class AgentTaskNode(BaseNode):
 
     def _directories(self, path: str) -> list[pathlib.Path]:
         """The directories an 'add_dirs' entry names: one, or with '*' every one that matches (in order)."""
+        if path.startswith(_NAMED_ROOT):
+            return self._under_named_root(path)
         parts = path.split("/")
         first = next((i for i, part in enumerate(parts) if "*" in part), None)
         if first is None:
@@ -865,6 +868,20 @@ class AgentTaskNode(BaseNode):
             raise ValueError(f"add_dirs: {path!r} goes up ('..') after a '*'")
         base = self._directory("/".join(parts[:first]))
         return sorted(match.resolve() for match in base.glob("/".join(pattern)))
+
+    def _under_named_root(self, path: str) -> list[pathlib.Path]:
+        """'${named}/…' in 'add_dirs': folders under the folder of 'named_dirs_env' ('${named}/*': every one of them).
+        None while that value is not set, and never one that a link leads outside it."""
+        env_name = str(self.properties["named_dirs_env"])
+        value = environment.get(env_name) if env_name else None
+        if not value:
+            return []
+        rest = path[len(_NAMED_ROOT) :].strip("/")
+        if ".." in rest.split("/"):
+            raise ValueError(f"add_dirs: {path!r} goes up ('..')")
+        root = pathlib.Path(value).expanduser().resolve()
+        found = [match.resolve() for match in sorted(root.glob(rest))] if rest else [root]
+        return [target for target in found if target == root or root in target.parents]
 
     def _child_env(self, user_servers: bool = False) -> tuple[dict[str, str], list[str]]:
         """The environment the child gets, and the values in it that must not be shown."""
