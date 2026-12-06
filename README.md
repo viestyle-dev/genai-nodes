@@ -187,7 +187,7 @@ What the agent may do is set on the node, not left to the prompt:
 
 | Property | What it limits |
 | --- | --- |
-| `working_directory_env`, `working_directory`, `add_dirs` | Where the agent works and what else it may read. A path is under the folder an environment value names, absolute, or `${data}/…` (the graph's data folder). An `add_dirs` name with `*` stands for every directory that matches. A directory that holds the graph's data folder is refused: the agent may write where it works, and could change the graph's data there |
+| `working_directory_env`, `working_directory`, `add_dirs` | Where the agent works and what else it may read. A path is under the folder an environment value names, absolute, or `${data}/…` (the graph's data folder). An `add_dirs` name with `*` stands for every directory that matches, and `${named}/…` is under the folder of `named_dirs_env` (`${named}/*`: every folder there; nothing while that value is not set; `..` is refused, and a link that leads outside that folder is left out). A directory that holds the graph's data folder is refused: the agent may write where it works, and could change the graph's data there |
 | `tools`, `allowed_tools`, `permission_mode` | The tools the agent has, and the ones that run without asking. Nobody can answer a question in a run, so what would ask is refused. By default the agent reads inside its directories and changes nothing |
 | `command`, `path_env` | The CLI that runs, by name, and the environment value holding this machine's folders of programs: where the CLI and the agent's commands are looked up. Only absolute folders are used (a relative one would be looked up where the agent writes) |
 | `pass_env` | The environment values the child gets. Nothing else of the engine's environment (other keys, tokens) is passed |
@@ -211,7 +211,11 @@ properties. `usage` says what ran: `model`, `models` (every model the CLI
 used in the run, for example after a fallback), the `effort`, the tools it
 called (`tools`: `{name: [calls, failures]}`, and `tool_error`: what the last
 failed call said, without the values the node keeps secret), and
-`stopped_by: "budget"` when the run ended at `max_budget_usd`. It is sent when
+`stopped_by: "budget"` when the run ended at `max_budget_usd`, and `limits`:
+the account's usage limits as the CLI last said them in the run (from its
+`rate_limit_event`, or from the error of a run the limit refused):
+`{status, resets_at, type, windows: {five_hour|seven_day: {utilization,
+resets_at, status}}}`, left out when the CLI said nothing of them. It is sent when
 the run ends, before `text` or `error`: a node that receives both can tell an
 answer written without its tools (a tool that failed, a connector that needs
 signing in again) from one that used them.
@@ -227,7 +231,8 @@ environment value names (`named_dirs_env`), for example the work folders of the
 projects related to this one (`["lib"]` is `$DESK_WORK_ROOT/lib`). A name is a
 relative path without `..`; one that does not exist, or a link that leads
 outside that folder, is left out; the latest value holds, `[]` = none. With
-`named_dirs_env` empty the input gives nothing.
+`named_dirs_env` empty the input gives nothing. To give every folder there to
+every run, write `${named}/*` in `add_dirs`.
 
 - Authentication is the CLI's own. With `ANTHROPIC_API_KEY` in `pass_env` (the
   default) and set as an environment value, the run uses that key; otherwise
