@@ -398,7 +398,7 @@ wheels = [
 
 [[package]]
 name = "genai-nodes"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic", marker = "sys_platform != 'android' and sys_platform != 'ios'" },
