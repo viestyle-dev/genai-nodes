@@ -202,6 +202,15 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 
 
+if "--resume" in argv and session == "gone":
+    # As CLI 2.1.346 says it: a conversation that is not there ends the run before its first turn (no 'init'), the
+    # reason in 'errors' (no 'result') and on stderr, code 1
+    print("No conversation found with session ID: " + session, file=sys.stderr)
+    emit({{"type": "result", "subtype": "error_during_execution", "duration_ms": 0, "duration_api_ms": 0, "is_error": True,
+          "num_turns": 0, "stop_reason": None, "session_id": session, "total_cost_usd": 0, "modelUsage": {{}},
+          "permission_denials": [], "errors": ["No conversation found with session ID: " + session],
+          "startup_failure_reason": "resume_target_not_found"}})
+    sys.exit(1)
 emit({{"type": "system", "subtype": "init", "session_id": session, "model": argv[argv.index("--model") + 1] if "--model" in argv else "fake-default", "mcp_servers": [
     {{"name": "claude.ai Slack", "status": "connected"}}, {{"name": "claude.ai Box", "status": "needs-auth"}},
 ]}})
@@ -278,6 +287,12 @@ if word == "limit":
 if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
+    sys.exit(1)
+if word == "bare":
+    # A failed run's result that says nothing of why: the reason is on stderr only
+    print("the reason, on stderr", file=sys.stderr)
+    emit({{"type": "result", "subtype": "error_during_execution", "is_error": True,
+          "session_id": session, "total_cost_usd": 0, "num_turns": 0, "duration_ms": 0}})
     sys.exit(1)
 emit({{"type": "assistant", "message": {{"content": [
     {{"type": "text", "text": "Looking at the files."}},
@@ -1021,6 +1036,41 @@ def test_agent_reports_failures_without_the_key(cli, work):
     got = run_agent(node, "refuse this", work)
     assert got["text"] == [] and got["error"] == ["budget reached"]
     assert json.loads(got["usage"][0])["turns"] == 9  # what the failed run cost is still reported
+
+
+@posix
+def test_agent_says_why_a_run_ended_before_its_first_turn(cli, work):
+    """A conversation to go on with that is not there (another machine): the CLI says why in the result's 'errors',
+    and the error carries it, where a caller looks for it to start anew (a 'fresh_on')."""
+    node = make_agent(cli, work)
+    got = run_agent(node, "go on", work, session="gone")
+    assert got["text"] == [] and got["busy"] == [True, False]
+    assert got["error"] == ["error_during_execution: No conversation found with session ID: gone"]
+    usage = json.loads(got["usage"][0])
+    assert usage["session"] == "gone" and usage["cost_usd"] == 0 and usage["models"] == []
+
+    # A result that says nothing of why: what the CLI said on stderr
+    node = make_agent(cli, work)
+    got = run_agent(node, "bare", work)
+    assert got["error"] == ["error_during_execution: the reason, on stderr"]
+
+
+@pytest.mark.skipif(os.environ.get("GENAI_REAL_CLI") != "1", reason="runs the real agent CLI: set GENAI_REAL_CLI=1")
+def test_the_real_cli_says_a_conversation_is_not_there_as_callers_look_for_it(work):
+    """The installed CLI, asked to go on with a conversation that is not there, says so in words a caller's 'fresh_on'
+    finds ((?i)no conversation found). Run it when the CLI's version changes. No model is called: it costs nothing."""
+    import re
+    import shutil
+    import uuid
+
+    command = shutil.which("claude")
+    if command is None:
+        pytest.skip("the agent CLI 'claude' is not on the PATH")
+    node = make_agent(command, work)
+    got = run_agent(node, "hello", work, session=str(uuid.uuid4()))
+    assert got["text"] == [] and got["error"]
+    assert re.search(r"(?i)no conversation found", got["error"][-1]), got["error"][-1]
+    assert json.loads(got["usage"][0])["cost_usd"] == 0
 
 
 @posix

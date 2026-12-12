@@ -1197,11 +1197,22 @@ class AgentTaskNode(BaseNode):
             return self._reason
         if stopped:
             return "stopped"
+        tail = stderr.strip().splitlines()[-1] if stderr.strip() else ""
         if result is not None:
-            return str(result.get("result") or result.get("subtype") or "the agent reported an error")
+            said = str(result.get("result") or "").strip()
+            if said:
+                return said
+            # A run that ended before its first turn (e.g. no conversation to resume, 2.1.346) says why in 'errors',
+            # not in 'result': the reason goes into the error, where whoever reads it (a 'fresh_on') finds it
+            errors = result.get("errors")
+            why = "; ".join(str(e).strip() for e in errors if str(e).strip()) if isinstance(errors, list) else ""
+            subtype = str(result.get("subtype") or "")
+            why = why or tail
+            if why:
+                return f"{subtype}: {why}" if subtype else why
+            return subtype or "the agent reported an error"
         if code is None:
             return stderr or "the agent CLI did not start"
-        tail = stderr.strip().splitlines()[-1] if stderr.strip() else ""
         return f"the agent CLI ended with code {code}" + (f": {tail}" if tail else "")
 
     def _on_timeout(self):
