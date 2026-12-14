@@ -127,8 +127,8 @@ PATH: the `python` of a project the agent works on is not the engine's.
 or `found: false` with an `error` that names the value to set. No model is
 called. An app can show it on a settings page. A node that names
 `user_mcp_tools_env` also says `user_mcp_tools` (the rules a run would allow;
-`user_mcp_tools_error` when a run would refuse the value) and answers a second
-time with `servers`: the user's MCP servers as the CLI lists them
+`user_mcp_tools_error` when a run would refuse the value); one that names it or
+has `user_servers` answers a second time with `servers`: the user's MCP servers as the CLI lists them
 (`claude mcp list`, run in the home directory, which takes seconds), each with
 its state in the CLI's words (`connected`, `needs authentication`, …).
 
@@ -162,6 +162,22 @@ not connected, as before. What the node does and refuses with a value:
 - A permission mode that runs tools unasked (`bypassPermissions`, `auto`) is
   refused: the list would no longer be the limit.
 
+A graph can also take all of your servers, whichever you connected, with
+nothing listed: `user_servers` on. They are connected as with a value (with
+`ToolSearch`, and the CLI made to wait for them); what `allowed_tools` names
+runs unasked, and every other tool of them is asked about with `ask` (each
+server the CLI connects counts as given) or refused without it. The setting
+source `project` in a confined run and a permission mode that runs tools
+unasked are refused, as with a value. Whoever answers `ask` decides each call:
+an app can, for example, allow what only reads by the tool's name and ask a
+person about the rest.
+
+`chrome` on turns on Claude in Chrome (the CLI's `--chrome`): the user's own
+Chrome through its extension, with the user's sign-ins. `claude -p` has it
+only when asked for, whatever `/chrome` says for the terminal. Its tools are
+`mcp__claude-in-chrome__…`: what `allowed_tools` names runs unasked, the
+others are asked about with `ask`. Meant for a run the user is there for.
+
 With `ask` on, a call that needs permission is not refused but asked about:
 the node sends it on `ask` as `{id, state: "open", tool, input, session, node}`
 and the run waits for `answer` (`{id, allow, message?}`) up to `ask_timeout_s`
@@ -171,7 +187,8 @@ listens on the loopback address with a token made for the run, and gives the
 CLI a small MCP server of this plugin (`ask_server.py`, the standard library
 only) as its permission prompt tool (`--permission-prompt-tool`). The agent
 itself cannot call that tool. A tool of an MCP server the agent was not given
-(not in `user_mcp_tools_env`, not in `mcp_config_env`) is refused without
+(not in `user_mcp_tools_env`, not in `mcp_config_env`, not connected with
+`user_servers`, not Claude in Chrome with `chrome`) is refused without
 asking. With tools that run commands outside the sandbox, the agent's commands
 can do whatever the user can (another run of the CLI included): asking then
 holds back the agent's own calls, not an agent turned against its owner. Wire `ask` to whatever decides (a policy, a person) and its
@@ -196,6 +213,8 @@ What the agent may do is set on the node, not left to the prompt:
 | `mcp_config_env` | The MCP servers of this machine the run connects to, e.g. a browser: an environment value holding the path of a configuration file or the JSON itself (`{"mcpServers": …}`); empty, or the value not set = none |
 | `ask`, `ask_timeout_s` | Calls that need permission are asked about on `ask` instead of refused, and wait for `answer` |
 | `user_mcp_tools_env` | The environment value where the user lists the tools of their own MCP servers the agent may use; empty or not set = those servers are not connected |
+| `user_servers` | Connect all of the user's own MCP servers, nothing listed: what `allowed_tools` names runs unasked, the rest is asked about with `ask` (or refused) |
+| `chrome` | Claude in Chrome (`--chrome`): the user's own Chrome with their sign-ins, for a run the user is there for |
 | `user_mcp_tools_only` | Of what that value lists, only these tools (full names, comma-separated): a node that needs a few tools of the user's list takes those and no other rule of it (another tool, a pattern with `*`). None of them in the value: the run does not start |
 | `timeout_s`, `max_budget_usd` | The limits of one run |
 | `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |

@@ -89,6 +89,8 @@ _ENGINE_SCRIPTS = os.path.realpath(sysconfig.get_path("scripts")) if sys.prefix 
 _PROGRESS_CHARS = 300
 _LEFTOVER_FILE = "genai-nodes-agents.json"
 _MCP_RULE = "mcp__"
+# The server --chrome connects, as its name appears in tool names
+_CHROME_SERVER = "claude-in-chrome"
 # The permission modes in which a tool outside the allow rules never runs unasked
 _ASKING_MODES = ("default", "acceptEdits", "dontAsk", "plan")
 # What the CLI's 'init' event says of a server whose tools the run will not have
@@ -292,8 +294,9 @@ class AgentTaskNode(BaseNode):
                 "the working directory and 'add_dirs' and changes nothing. The child process gets only the "
                 "environment values named in 'pass_env'; its settings come from 'setting_sources' "
                 "and 'settings', its MCP servers only from 'mcp_config_env' and, of the user's own, the tools the "
-                "environment value 'user_mcp_tools_env' names lists (with 'ask_any_server', every tool of the user's "
-                "servers, each call asked about); with 'sandbox' on and a tool that runs commands, its "
+                "environment value 'user_mcp_tools_env' names lists (with 'user_servers', all of the user's servers, "
+                "their tools allowed by 'allowed_tools' or asked about; with 'ask_any_server', every tool of the user's "
+                "servers, each call asked about; with 'chrome', Claude in Chrome); with 'sandbox' on and a tool that runs commands, its "
                 "shell commands run in the CLI's sandbox (no network, writes only in the working "
                 "directory) and a CLI that cannot sandbox refuses to start. A working directory or an added "
                 "directory that holds the graph's data folder is refused. Desktop only."
@@ -420,6 +423,27 @@ class AgentTaskNode(BaseNode):
             ),
             "data_type": "str",
             "default_value": "",
+        },
+        "user_servers": {
+            "description": (
+                "Connect the user's own MCP servers (the connectors of the account the CLI is signed in to and, with the "
+                "setting source 'user', those of the user's own configuration), whichever they are: nothing to list. What "
+                "'allowed_tools' names runs unasked; every other tool of them is asked about with 'ask' (each server the CLI "
+                "connects counts as given) and refused without it. With a list in 'tools' the CLI's ToolSearch is added so "
+                "that their definitions load on demand. Refused with the setting source 'project' in a confined run (the "
+                "working directory's .mcp.json would be started) and with a permission mode that runs tools unasked"
+            ),
+            "data_type": "bool",
+            "default_value": False,
+        },
+        "chrome": {
+            "description": (
+                "Turn on Claude in Chrome (the CLI's --chrome): the user's own Chrome through its extension, with the "
+                "user's sign-ins, for a run the user is there for. Its tools are 'mcp__claude-in-chrome__…': what "
+                "'allowed_tools' names runs unasked, the others are asked about with 'ask'"
+            ),
+            "data_type": "bool",
+            "default_value": False,
         },
         "user_mcp_tools_only": {
             "description": (
@@ -645,8 +669,8 @@ class AgentTaskNode(BaseNode):
     def _on_check(self, values: list[PortValue]):
         """Whether the CLI is there for a run, as a run would find it; no run is started.
 
-        A node that names the user's MCP tools also says which of them a run would allow, and
-        answers once more with the user's servers: the CLI takes seconds to list them.
+        A node that names the user's MCP tools also says which of them a run would allow; one that names them or
+        has all of the user's servers answers once more with those servers: the CLI takes seconds to list them.
         """
         loop = self._loop
         if loop is None:
@@ -659,9 +683,9 @@ class AgentTaskNode(BaseNode):
             self._outs["status"].dispatch(_text(json.dumps({"found": False, "error": str(e)})))
             return
 
-        lists_servers = bool(self.properties["user_mcp_tools_env"])
+        lists_servers = bool(self.properties["user_mcp_tools_env"]) or bool(self.properties["user_servers"])
         tools = {}
-        if lists_servers:
+        if self.properties["user_mcp_tools_env"]:
             try:
                 tools = {"user_mcp_tools": self._user_mcp_rules()}
             except ValueError as e:
@@ -723,7 +747,8 @@ class AgentTaskNode(BaseNode):
                 self._require_apart_from_data(pathlib.Path(directory), "the added directory")
             user_rules = self._user_mcp_rules()
             any_server = self._any_server()
-            env, secrets = self._child_env(user_servers=bool(user_rules) or any_server)
+            all_servers = self._user_servers()
+            env, secrets = self._child_env(user_servers=bool(user_rules) or any_server or all_servers)
             command = self._command(env.get("PATH", ""))
             session, resumed = (self._session, True) if self._session else (str(uuid.uuid4()), False)
             machine_mcp = self._machine_mcp_config()
@@ -749,7 +774,10 @@ class AgentTaskNode(BaseNode):
         self._run_session, self._result, self._reason = session, None, ""
         self._tool_names, self._tool_counts, self._tool_error = {}, {}, ""
         self._secrets = secrets
-        self._user_rules = user_rules
+        # The servers whose tools the run relies on, said when the CLI does not connect them: the listed ones, or with
+        # all of the user's servers, those of the tools 'allowed_tools' names
+        self._user_rules = user_rules or ([rule for rule in _names(self.properties["allowed_tools"]) if rule.startswith(_MCP_RULE)]
+                                          if all_servers else [])
         self._pid_recorded = False
         self._run = AgentProcess(
             argv, cwd, env, self._prompt, self._loop, self._on_line, self._on_exit,
@@ -855,6 +883,21 @@ class AgentTaskNode(BaseNode):
             )
         return rules
 
+    def _user_servers(self) -> bool:
+        """'user_servers', where it is sound: the user's servers are connected, and a confined run starts none its
+        working directory names; a permission mode that runs tools unasked would run all of theirs. Else the run does
+        not start."""
+        p = self.properties
+        if not p["user_servers"]:
+            return False
+        mode = str(p["permission_mode"])
+        if mode not in _ASKING_MODES:
+            raise ValueError(f"user_servers connects every server of the user's: permission_mode {mode!r} would run their tools unasked")
+        confined = bool(p["sandbox"]) or not _runs_commands(str(p["tools"]))
+        if confined and "project" in _names(p["setting_sources"]):
+            raise ValueError("user_servers cannot be used with the setting source 'project' in a confined run: the working directory's .mcp.json would be started")
+        return True
+
     def _directories(self, path: str) -> list[pathlib.Path]:
         """The directories an 'add_dirs' entry names: one, or with '*' every one that matches (in order)."""
         if path.startswith(_NAMED_ROOT):
@@ -959,7 +1002,7 @@ class AgentTaskNode(BaseNode):
         tools = str(p["tools"]).strip()
         if tools != "default":
             names = [] if tools == "none" else _names(tools)
-            if (user_rules or p["ask_any_server"]) and "ToolSearch" not in names:
+            if (user_rules or p["ask_any_server"] or p["user_servers"]) and "ToolSearch" not in names:
                 # Without it the CLI puts every tool definition of every server into each request
                 names.append("ToolSearch")
             argv += ["--tools", ",".join(names)]
@@ -996,11 +1039,14 @@ class AgentTaskNode(BaseNode):
                 "${graphs}": data.resolve().parent.parent if data is not None else None,
             }
             argv += ["--settings", json.dumps(_filled_settings(settings, places), ensure_ascii=False)]
-        if not user_rules and not p["ask_any_server"]:
+        if not user_rules and not p["ask_any_server"] and not p["user_servers"]:
             # Only the MCP servers named here, whatever the user's or the directory's files say
             argv.append("--strict-mcp-config")
         if machine_mcp:
             argv += ["--mcp-config", machine_mcp]
+        if p["chrome"]:
+            # A run of 'claude -p' has no Claude in Chrome unless asked for, whatever the user's '/chrome' says
+            argv.append("--chrome")
         for directory in add_dirs:
             argv += ["--add-dir", directory]
         return argv
@@ -1156,6 +1202,8 @@ class AgentTaskNode(BaseNode):
             except (OSError, ValueError, AttributeError):
                 servers = {}
             keys |= {_NOT_IN_A_TOOL_NAME.sub("_", str(name)) for name in servers}
+        if self.properties["chrome"]:
+            keys.add(_CHROME_SERVER)
         return tuple(sorted(keys))
 
     def _decide_now(self, tool: str) -> tuple[bool, str] | None:
@@ -1163,14 +1211,16 @@ class AgentTaskNode(BaseNode):
 
         Refused: a call outside 'ask_tools', and (unless 'ask_any_server') a tool of an MCP server the
         agent was not given. The server is the longest one of the run's servers whose name starts the
-        tool's name (a server's name may hold '__').
+        tool's name (a server's name may hold '__'). With 'user_servers', every server the CLI connected
+        was given.
         """
         if not any(fnmatch.fnmatchcase(tool, pattern) for pattern in _names(self.properties["ask_tools"])):
             return False, "This call is not one this agent may ask about: it is refused. Do not retry it."
         if tool.startswith(_MCP_RULE) and not self.properties["ask_any_server"]:
             known = set(self._ask_servers) | set(self._run_servers)
+            given = known if self.properties["user_servers"] else set(self._ask_servers)
             owners = [key for key in known if tool.startswith(f"{_MCP_RULE}{key}__")]
-            if not owners or max(owners, key=len) not in self._ask_servers:
+            if not owners or max(owners, key=len) not in given:
                 return False, "This tool's MCP server is not one this agent was given: the call is refused. Do not retry it."
         return None
 

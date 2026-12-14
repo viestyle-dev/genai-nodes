@@ -812,6 +812,53 @@ def test_agent_refuses_what_nobody_answers_and_tools_of_servers_it_was_not_given
     assert [q["tool"] for q in asked] == ["Edit"]
 
 
+@posix
+def test_an_agent_with_all_the_users_servers_asks_about_their_tools_and_runs_the_allowed_ones(cli, work):
+    """'user_servers': whichever servers the user connected, nothing listed. The CLI's servers are given (Slack is in
+    the fake CLI's 'init'), a server it did not connect is not (Drive), and what 'allowed_tools' names runs unasked."""
+    def make_all(**props):
+        return make_agent(cli, work, ask=True, user_servers=True, setting_sources="none", **props)
+
+    report = json.loads(run_agent(make_all(allowed_tools=SLACK_READ, tools="none"), "look", work)["text"][0])
+    argv = report["argv"]
+    assert "--strict-mcp-config" not in argv and report["waits"] == "0"
+    assert argv[argv.index("--tools") + 1] == "ToolSearch"
+    assert argv[argv.index("--allowedTools") + 1] == SLACK_READ
+
+    got, asked = run_asking(make_all(), "askcall mcp__claude_ai_Slack__slack_send_message", work, lambda q: {"allow": False})
+    assert [q["tool"] for q in asked] == ["mcp__claude_ai_Slack__slack_send_message"]
+    got, asked = run_asking(make_all(), f"askcall {DRIVE_CREATE}", work, lambda q: {"allow": True})
+    answer = json.loads(got["text"][0])["answer"]
+    assert asked == [] and answer["behavior"] == "deny" and "not one this agent was given" in answer["message"]
+
+    # A server named only in 'allowed_tools' that the CLI does not connect is said, as with a list
+    got = run_agent(make_agent(cli, work, user_servers=True, allowed_tools="mcp__claude_ai_Box__search", tools="none",
+                               setting_sources="none"), "look", work)
+    assert got["progress"][0] == "MCP servers without tools in this run: claude.ai Box (needs-auth)"
+
+
+@posix
+def test_all_the_users_servers_are_refused_where_they_would_run_unasked_or_start_the_directorys(cli, work):
+    def refused(**props):
+        got = run_agent(make_agent(cli, work, user_servers=True, **props), "look", work)
+        assert got["text"] == [] and got["busy"] == []
+        return got["error"][-1]
+
+    assert "permission_mode 'bypassPermissions' would run their tools unasked" in refused(permission_mode="bypassPermissions")
+    assert "the working directory's .mcp.json would be started" in refused(setting_sources="user,project")
+
+
+@posix
+def test_claude_in_chrome_is_asked_for_and_its_tools_are_given(cli, work):
+    report = json.loads(run_agent(make_agent(cli, work, chrome=True), "look", work)["text"][0])
+    assert "--chrome" in report["argv"] and "--strict-mcp-config" in report["argv"]
+    assert "--chrome" not in json.loads(run_agent(make_agent(cli, work), "look", work)["text"][0])["argv"]
+    # Its tools may be asked about though no list names the server
+    got, asked = run_asking(make_agent(cli, work, ask=True, chrome=True, setting_sources="none"),
+                            "askcall mcp__claude-in-chrome__computer", work, lambda q: {"allow": False})
+    assert [q["tool"] for q in asked] == ["mcp__claude-in-chrome__computer"]
+
+
 CALLER = {"ask": True, "ask_any_server": True, "tools": "none", "setting_sources": "none", "permission_mode": "default"}
 
 
@@ -1016,6 +1063,10 @@ def test_agent_check_lists_the_users_mcp_servers_when_the_node_names_their_tools
     # A value a run would refuse is said, not hidden
     status = check_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS"), work, {"MY_TOOLS": "Bash"}, answers=2)
     assert "'Bash' is not a tool of an MCP server" in status["user_mcp_tools_error"] and "user_mcp_tools" not in status
+    # A node with all of the user's servers lists them too (it names no tools)
+    status = check_agent(make_agent(cli, work, user_servers=True), work, answers=2)
+    assert [server["name"] for server in status["servers"]] == ["claude.ai Slack", "claude.ai Box", "files"]
+    assert "user_mcp_tools" not in status
 
 
 def test_agent_declares_the_value_for_this_machines_folders():
