@@ -91,6 +91,10 @@ _LEFTOVER_FILE = "genai-nodes-agents.json"
 _MCP_RULE = "mcp__"
 # The server --chrome connects, as its name appears in tool names
 _CHROME_SERVER = "claude-in-chrome"
+# The runs that drive the user's Chrome ('chrome'), in the order they started: the first runs, the others wait for the
+# ones before them to end. One line for every graph of the engine (one process): the extension drives one browser, and
+# two runs at once would act in each other's tabs
+_CHROME_RUNS: list["AgentTaskNode"] = []
 # The permission modes in which a tool outside the allow rules never runs unasked
 _ASKING_MODES = ("default", "acceptEdits", "dontAsk", "plan")
 # What the CLI's 'init' event says of a server whose tools the run will not have
@@ -439,8 +443,9 @@ class AgentTaskNode(BaseNode):
         "chrome": {
             "description": (
                 "Turn on Claude in Chrome (the CLI's --chrome): the user's own Chrome through its extension, with the "
-                "user's sign-ins, for a run the user is there for. Its tools are 'mcp__claude-in-chrome__…': what "
-                "'allowed_tools' names runs unasked, the others are asked about with 'ask'"
+                "user's sign-ins. Its tools are 'mcp__claude-in-chrome__…': what 'allowed_tools' names runs unasked, "
+                "the others are asked about with 'ask'. Such runs take turns across the engine's graphs: one waits for "
+                "those before it to end (said on 'progress'), and its time ('timeout_s') runs from its start"
             ),
             "data_type": "bool",
             "default_value": False,
@@ -535,6 +540,7 @@ class AgentTaskNode(BaseNode):
         self._run_limits: dict = {}  # the account's usage limits as the CLI last said them in this run
         self._loop: asyncio.AbstractEventLoop | None = None
         self._run: AgentProcess | None = None
+        self._timeout_s = 0.0  # the run's time, which starts when its child does (a run that uses Chrome may wait)
         self._ending_run: AgentProcess | None = None  # stopped by finalize(), not known to have left yet
         self._leftover: threading.Thread | None = None  # ends the child an engine that was killed left behind
         self._run_session = ""
@@ -569,6 +575,7 @@ class AgentTaskNode(BaseNode):
         if self._run is not None:
             self._run.stop(silent=True)  # returns at once; the child gets its grace period
             self._ending_run, self._run = self._run, None
+        self._leave_chrome()
         self._loop = None
 
     async def wait_finalized(self):
@@ -665,6 +672,7 @@ class AgentTaskNode(BaseNode):
             self._next = False  # a run asked for while this one stops is cancelled with it
             self._reason = "cancelled"
             self._run.stop()
+            self._stop_waiting_for_chrome()
 
     def _on_check(self, values: list[PortValue]):
         """Whether the CLI is there for a run, as a run would find it; no run is started.
@@ -785,17 +793,62 @@ class AgentTaskNode(BaseNode):
         )
         self._remember_child(None)
         self._run_options, self._run_model, self._run_limits = dict(self._options), "", {}
-        self._timer = self._loop.call_later(float(self._option("timeout_s")), self._on_timeout)
+        self._timeout_s = float(self._option("timeout_s"))
+        waits = self._line_up_for_chrome()
+        if not waits:
+            self._timer = self._loop.call_later(self._timeout_s, self._on_timeout)
         # Inside the trigger's dispatch: its originator commits these
         self._outs["session"].dispatch(_text(session))
         self._outs["busy"].dispatch([np.array([True])])
+        if waits:
+            self._outs["progress"].dispatch(_text("Waits for the run before it that uses Chrome to end"))
         tools_env = str(self.properties["user_mcp_tools_env"])
         if tools_env and not user_rules:
             # Said where the run is watched: the agent itself cannot see why it has no such tools
             self._outs["progress"].dispatch(_text(f"No tools of the user's MCP servers in this run: the environment value {tools_env} is not set"))
+        if self._leftover is None and not waits:
+            self._run.start()
+        # else: its child is started when what the earlier engine left has been ended (_on_leftover_ended), and when
+        # the runs before it that use Chrome have ended (_chrome_turn)
+
+    # -- runs that drive the user's Chrome, one at a time ---------------------------
+
+    def _line_up_for_chrome(self) -> bool:
+        """A run with 'chrome' takes its place in the engine's line of them: True when it waits for others."""
+        if not self.properties["chrome"]:
+            return False
+        _CHROME_RUNS.append(self)
+        return _CHROME_RUNS[0] is not self
+
+    def _waits_for_chrome(self) -> bool:
+        return self in _CHROME_RUNS and _CHROME_RUNS[0] is not self
+
+    def _leave_chrome(self):
+        """This run no longer drives Chrome (it ended, or never will): the run after it starts when it was the first."""
+        if self not in _CHROME_RUNS:
+            return
+        first = _CHROME_RUNS[0] is self
+        _CHROME_RUNS.remove(self)
+        if first and _CHROME_RUNS:
+            _CHROME_RUNS[0]._chrome_turn()
+
+    def _chrome_turn(self):
+        """The runs before it that drive Chrome have ended: this one starts, and its time runs from now."""
+        if self._run is None or self._loop is None:
+            self._leave_chrome()  # it ended meanwhile: the turn goes on to the next
+            return
+        self._timer = self._loop.call_later(self._timeout_s, self._on_timeout)
+        self._outs["progress"].dispatch(_text("Chrome is free: the run starts"))
         if self._leftover is None:
             self._run.start()
-        # else: its child is started when what the earlier engine left has been ended (_on_leftover_ended)
+        self._flush()  # another run's end: nobody else commits it
+
+    def _stop_waiting_for_chrome(self):
+        """A run stopped while it waited for Chrome: it leaves the line and ends at once (its child is never started)."""
+        if self._waits_for_chrome():
+            _CHROME_RUNS.remove(self)
+            if self._leftover is None:
+                self._run.start()  # stopped: it says it ended, and starts nothing
 
     # -- the child's command line and environment ---------------------------------
 
@@ -1119,6 +1172,7 @@ class AgentTaskNode(BaseNode):
             self._asking = None
         self._run = None
         self._forget_child()
+        self._leave_chrome()
         if self._next:
             # It was cancelled and a run was asked for meanwhile: neither its usage nor its 'cancelled' goes out (the
             # one who cancelled it asked for the next run), and busy stays true when the next one starts
@@ -1348,10 +1402,11 @@ class AgentTaskNode(BaseNode):
         self._leftover = None
         if ended:
             logger.warning("%s: ended the agent process an engine that was killed left behind (pid %s)", self.name, pid)
-        if self._run is not None:
-            self._run.start()  # the run asked for meanwhile: its record took the place of the old one
-        else:
+        if self._run is None:
             self._forget_child()
+        elif not self._waits_for_chrome():
+            self._run.start()  # the run asked for meanwhile: its record took the place of the old one
+        # else: it starts when the runs before it that use Chrome have ended (_chrome_turn)
 
     # -- properties -------------------------------------------------------------
 

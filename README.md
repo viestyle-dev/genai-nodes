@@ -176,7 +176,10 @@ person about the rest.
 Chrome through its extension, with the user's sign-ins. `claude -p` has it
 only when asked for, whatever `/chrome` says for the terminal. Its tools are
 `mcp__claude-in-chrome__…`: what `allowed_tools` names runs unasked, the
-others are asked about with `ask`. Meant for a run the user is there for.
+others are asked about with `ask`. The extension drives one browser, so runs
+with `chrome` take turns across the engine's graphs: a run waits for those
+before it to end (it says so on `progress`), and its `timeout_s` runs from its
+start. A run cancelled while it waits ends at once.
 
 With `ask` on, a call that needs permission is not refused but asked about:
 the node sends it on `ask` as `{id, state: "open", tool, input, session, node}`
@@ -214,7 +217,7 @@ What the agent may do is set on the node, not left to the prompt:
 | `ask`, `ask_timeout_s` | Calls that need permission are asked about on `ask` instead of refused, and wait for `answer` |
 | `user_mcp_tools_env` | The environment value where the user lists the tools of their own MCP servers the agent may use; empty or not set = those servers are not connected |
 | `user_servers` | Connect all of the user's own MCP servers, nothing listed: what `allowed_tools` names runs unasked, the rest is asked about with `ask` (or refused) |
-| `chrome` | Claude in Chrome (`--chrome`): the user's own Chrome with their sign-ins, for a run the user is there for |
+| `chrome` | Claude in Chrome (`--chrome`): the user's own Chrome with their sign-ins; such runs take turns across the engine |
 | `user_mcp_tools_only` | Of what that value lists, only these tools (full names, comma-separated): a node that needs a few tools of the user's list takes those and no other rule of it (another tool, a pattern with `*`). None of them in the value: the run does not start |
 | `timeout_s`, `max_budget_usd` | The limits of one run |
 | `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |

@@ -320,8 +320,8 @@ def work(tmp_path):
     return root
 
 
-def make_agent(cli, work, **props):
-    node = AgentTaskNode("a")
+def make_agent(cli, work, name="a", **props):
+    node = AgentTaskNode(name)
     node.set_properties({
         "command": cli, "working_directory_env": "WORK_ROOT", "working_directory": "proj",
         "pass_env": "AGENT_KEY", "sandbox": False, "stop_grace_s": 2.0, **props,
@@ -857,6 +857,73 @@ def test_claude_in_chrome_is_asked_for_and_its_tools_are_given(cli, work):
     got, asked = run_asking(make_agent(cli, work, ask=True, chrome=True, setting_sources="none"),
                             "askcall mcp__claude-in-chrome__computer", work, lambda q: {"allow": False})
     assert [q["tool"] for q in asked] == ["mcp__claude-in-chrome__computer"]
+
+
+@posix
+def test_runs_that_use_chrome_take_turns_and_wait_without_their_time_running(cli, work):
+    """One Chrome for the engine: a second run waits for the first to end, then starts with all of its time."""
+    holder = make_agent(cli, work, "holder", chrome=True)
+    second = make_agent(cli, work, "second", chrome=True, timeout_s=0.5)
+    other = make_agent(cli, work, "other")  # no Chrome: it never waits
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-secret-123"}):
+            got = {}
+            for node in (holder, second, other):
+                node._do_activate()
+                got[node.name] = {name: collect(port) for name, port in node.outputs.items()}
+            holder.inputs["prompt"].dispatch(text("sleep long"))
+            holder.inputs["trigger"].dispatch(TRUE)
+            await asyncio.sleep(0.3)
+            second.inputs["prompt"].dispatch(text("look"))
+            second.inputs["trigger"].dispatch(TRUE)
+            other.inputs["prompt"].dispatch(text("look"))
+            other.inputs["trigger"].dispatch(TRUE)
+            await until(lambda: got["other"]["busy"][-1:] == [False])
+            await asyncio.sleep(1.0)  # longer than the second's time: it has not started, so it has not run out
+            waited = (list(got["second"]["text"]), list(got["second"]["progress"]), list(got["second"]["error"]))
+            holder.inputs["cancel"].dispatch(TRUE)
+            await until(lambda: got["second"]["busy"][-1:] == [False])
+            for node in (holder, second, other):
+                node._do_finalize()
+            return got, waited
+
+    got, (text_then, progress_then, errors_then) = asyncio.run(run())
+    assert text_then == [] and errors_then == [] and "Waits for the run before it that uses Chrome to end" in progress_then
+    assert got["other"]["text"] and "uses Chrome" not in " ".join(got["other"]["progress"])
+    assert json.loads(got["second"]["text"][0])["prompt"] == "look" and got["second"]["error"] == []
+    assert "Chrome is free: the run starts" in got["second"]["progress"]
+
+
+@posix
+def test_a_run_cancelled_while_it_waits_for_chrome_ends_at_once_and_never_starts(cli, work):
+    holder = make_agent(cli, work, "holder", chrome=True)
+    waiting = make_agent(cli, work, "waiting", chrome=True)
+
+    async def run():
+        with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-secret-123"}):
+            got = {}
+            for node in (holder, waiting):
+                node._do_activate()
+                got[node.name] = {name: collect(port) for name, port in node.outputs.items()}
+            holder.inputs["prompt"].dispatch(text("sleep long"))
+            holder.inputs["trigger"].dispatch(TRUE)
+            await asyncio.sleep(0.3)
+            waiting.inputs["prompt"].dispatch(text("look"))
+            waiting.inputs["trigger"].dispatch(TRUE)
+            waiting.inputs["cancel"].dispatch(TRUE)
+            await until(lambda: got["waiting"]["busy"][-1:] == [False])
+            still = holder._run is not None
+            holder.inputs["cancel"].dispatch(TRUE)
+            await until(lambda: got["holder"]["busy"][-1:] == [False])
+            for node in (holder, waiting):
+                node._do_finalize()
+            return got, still
+
+    got, still = asyncio.run(run())
+    assert got["waiting"]["text"] == [] and still  # it ended, and the run that has Chrome went on
+    from genai_nodes import agent_nodes
+    assert agent_nodes._CHROME_RUNS == []
 
 
 CALLER = {"ask": True, "ask_any_server": True, "tools": "none", "setting_sources": "none", "permission_mode": "default"}
