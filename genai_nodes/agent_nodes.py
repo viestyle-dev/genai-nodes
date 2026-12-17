@@ -329,7 +329,9 @@ class AgentTaskNode(BaseNode):
                 "usage": (
                     "Cost, turns and duration of the run, the model the CLI ran ('model', and 'models' when it used more), the effort "
                     "asked for, the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call "
-                    "said), 'stopped_by': 'budget' when the run reached its cost limit, and 'limits': the account's usage limits as "
+                    "said), 'stopped_by': 'budget' when the run reached its cost limit, 'context_tokens' and 'context_max_tokens': how "
+                    "large the conversation's context was at the run's last request and at its largest (a helper agent's not counted), "
+                    "and 'limits': the account's usage limits as "
                     "the CLI last said them ({status, resets_at, windows: {five_hour|seven_day: {utilization, resets_at, status}}}), "
                     "as JSON. Sent when the run ends, before 'text' or 'error'"
                 ),
@@ -550,6 +552,7 @@ class AgentTaskNode(BaseNode):
         self._secrets: list[str] = []
         self._user_rules: list[str] = []  # the run's allow rules for the user's MCP servers
         self._tool_names: dict[str, str] = {}  # the run's tool calls: their id -> the tool's name
+        self._context = (0, 0)  # how large the run's context was (set again when a run starts)
         self._tool_counts: dict[str, list[int]] = {}  # the run's tools: name -> [calls, failures]
         self._tool_error = ""  # what the run's last failed tool call said
         self._pid_recorded = False
@@ -793,6 +796,7 @@ class AgentTaskNode(BaseNode):
         )
         self._remember_child(None)
         self._run_options, self._run_model, self._run_limits = dict(self._options), "", {}
+        self._context = (0, 0)  # the run's own requests: how large the last one's context was, and the largest
         self._timeout_s = float(self._option("timeout_s"))
         waits = self._line_up_for_chrome()
         if not waits:
@@ -1119,6 +1123,13 @@ class AgentTaskNode(BaseNode):
             return
         if kind == "assistant" or kind == "user":
             self._count_tools(event, kind == "user")
+        if kind == "assistant" and not event.get("parent_tool_use_id"):
+            # How much the conversation holds now (a helper agent's requests are its own): what the next visit would
+            # carry if it went on with this conversation
+            said = (event.get("message") or {}).get("usage") or {}
+            held = sum(int(said.get(key) or 0) for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            if held:
+                self._context = (held, max(held, self._context[1]))
         limits = _limits_said(event)
         if limits:
             self._run_limits = limits
@@ -1196,6 +1207,8 @@ class AgentTaskNode(BaseNode):
                 "effort": str(self._run_options.get("effort") or self.properties["effort"]),
                 "tools": self._tool_counts,
             }
+            if self._context[0]:
+                usage["context_tokens"], usage["context_max_tokens"] = self._context
             if self._tool_error:
                 usage["tool_error"] = self._tool_error
             if self._run_limits:

@@ -273,6 +273,14 @@ if word == "tools":
     emit({{"type": "result", "subtype": "success", "is_error": False, "result": "{{}}",
           "session_id": session, "total_cost_usd": 0.01, "num_turns": 2, "duration_ms": 5}})
     sys.exit(0)
+if word == "context":
+    # Two requests of the run (the second holds more) and one of a helper agent, larger still (not the run's own)
+    for held, parent in ((1000, None), (50000, "toolu_h"), (4000, None)):
+        emit({{"type": "assistant", "parent_tool_use_id": parent, "message": {{"content": [{{"type": "text", "text": "."}}],
+              "usage": {{"input_tokens": 10, "cache_creation_input_tokens": held - 110, "cache_read_input_tokens": 100}}}}}})
+    emit({{"type": "result", "subtype": "success", "is_error": False, "result": "{{}}",
+          "session_id": session, "total_cost_usd": 0.01, "num_turns": 3, "duration_ms": 5}})
+    sys.exit(0)
 if word == "limit":
     # The account's limits at the start of the run, then the limit refuses the run (as the CLI says both)
     emit({{"type": "rate_limit_event", "rate_limit_info": {{"status": "allowed", "resetsAt": 1700000000, "rateLimitType": "five_hour",
@@ -664,6 +672,13 @@ def test_agent_usage_counts_the_tool_calls_and_their_failures(cli, work):
 
 
 @posix
+@posix
+def test_agent_usage_says_how_large_the_conversations_context_is(cli, work):
+    got = run_agent(make_agent(cli, work), "context", work)
+    usage = json.loads(got["usage"][-1])
+    assert (usage["context_tokens"], usage["context_max_tokens"]) == (4000, 4000)
+
+
 def test_agent_usage_says_the_accounts_limits_as_the_cli_last_said_them(cli, work):
     got = run_agent(make_agent(cli, work), "limit", work)
     limits = json.loads(got["usage"][-1])["limits"]
