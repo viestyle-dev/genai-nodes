@@ -87,6 +87,9 @@ _NAMED_ROOT = "${named}"  # in 'add_dirs': the folder of 'named_dirs_env'
 # PATH when the engine was started through it, and never the agent's business
 _ENGINE_SCRIPTS = os.path.realpath(sysconfig.get_path("scripts")) if sys.prefix != sys.base_prefix else None
 _PROGRESS_CHARS = 300
+# What this node itself says of a run on 'progress' (waiting for Chrome, MCP servers without tools) begins so: a page
+# tells it from the agent's own words and operations (desk-nodes' JobStep: AGENT_NOTE)
+NOTE = "(agent) "
 _LEFTOVER_FILE = "genai-nodes-agents.json"
 _MCP_RULE = "mcp__"
 # The server --chrome connects, as its name appears in tool names
@@ -325,7 +328,7 @@ class AgentTaskNode(BaseNode):
             outputs={
                 "text": "The agent's result",
                 "session": "Session id of the run (sent when the run starts)",
-                "progress": "What the agent is doing, one short line at a time",
+                "progress": f"What the agent is doing, one short line at a time: its words, its operations ('<Tool>: <first value>'), and what this node says of the run, beginning '{NOTE}'",
                 "usage": (
                     "Cost, turns and duration of the run, the model the CLI ran ('model', and 'models' when it used more), the effort "
                     "asked for, the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call "
@@ -805,11 +808,11 @@ class AgentTaskNode(BaseNode):
         self._outs["session"].dispatch(_text(session))
         self._outs["busy"].dispatch([np.array([True])])
         if waits:
-            self._outs["progress"].dispatch(_text("Waits for the run before it that uses Chrome to end"))
+            self._outs["progress"].dispatch(_text(NOTE + "Waits for the run before it that uses Chrome to end"))
         tools_env = str(self.properties["user_mcp_tools_env"])
         if tools_env and not user_rules:
             # Said where the run is watched: the agent itself cannot see why it has no such tools
-            self._outs["progress"].dispatch(_text(f"No tools of the user's MCP servers in this run: the environment value {tools_env} is not set"))
+            self._outs["progress"].dispatch(_text(NOTE + f"No tools of the user's MCP servers in this run: the environment value {tools_env} is not set"))
         if self._leftover is None and not waits:
             self._run.start()
         # else: its child is started when what the earlier engine left has been ended (_on_leftover_ended), and when
@@ -842,7 +845,7 @@ class AgentTaskNode(BaseNode):
             self._leave_chrome()  # it ended meanwhile: the turn goes on to the next
             return
         self._timer = self._loop.call_later(self._timeout_s, self._on_timeout)
-        self._outs["progress"].dispatch(_text("Chrome is free: the run starts"))
+        self._outs["progress"].dispatch(_text(NOTE + "Chrome is free: the run starts"))
         if self._leftover is None:
             self._run.start()
         self._flush()  # another run's end: nobody else commits it
@@ -1144,7 +1147,7 @@ class AgentTaskNode(BaseNode):
             unusable = unusable_servers(event, self._user_rules)
             if unusable:
                 logger.warning("%s: MCP servers without tools in this run: %s", self.name, ", ".join(unusable))
-                self._outs["progress"].dispatch(_text(_clip("MCP servers without tools in this run: " + ", ".join(unusable))))
+                self._outs["progress"].dispatch(_text(NOTE + _clip("MCP servers without tools in this run: " + ", ".join(unusable))))
                 self._flush()
         if not self._pid_recorded and self._run is not None and self._run.pid is not None:
             self._pid_recorded = True

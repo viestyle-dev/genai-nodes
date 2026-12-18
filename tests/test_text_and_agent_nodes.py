@@ -20,7 +20,7 @@ from nonoha_core import environment
 
 from genai_nodes import agent_nodes
 from genai_nodes import providers as prov
-from genai_nodes.agent_nodes import AgentTaskNode, progress_lines, unusable_servers
+from genai_nodes.agent_nodes import NOTE, AgentTaskNode, progress_lines, unusable_servers
 from genai_nodes.agent_process import end_leftover, listed_servers, process_start
 from genai_nodes.nodes import LLMTextNode
 
@@ -626,7 +626,7 @@ def test_agent_gets_the_users_mcp_tools_the_environment_value_lists(cli, work):
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob,ToolSearch"
     assert report["waits"] == "0"
     # A server a rule names that gives no tools is said once, in the CLI's words
-    assert got["progress"][0] == "MCP servers without tools in this run: claude.ai Box (needs-auth)"
+    assert got["progress"][0] == NOTE + "MCP servers without tools in this run: claude.ai Box (needs-auth)"
 
     # Without a value nothing changes: the servers stay unconnected, and the progress says why
     got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", tools="none"), "look", work)
@@ -634,7 +634,7 @@ def test_agent_gets_the_users_mcp_tools_the_environment_value_lists(cli, work):
     assert "--strict-mcp-config" in report["argv"] and report["waits"] == ""
     assert report["argv"][report["argv"].index("--tools") + 1] == "" and "--allowedTools" not in report["argv"]
     assert got["progress"] == [
-        "No tools of the user's MCP servers in this run: the environment value MY_TOOLS is not set",
+        NOTE + "No tools of the user's MCP servers in this run: the environment value MY_TOOLS is not set",
         "Looking at the files.", "Read: README.md",
     ]
 
@@ -849,7 +849,7 @@ def test_an_agent_with_all_the_users_servers_asks_about_their_tools_and_runs_the
     # A server named only in 'allowed_tools' that the CLI does not connect is said, as with a list
     got = run_agent(make_agent(cli, work, user_servers=True, allowed_tools="mcp__claude_ai_Box__search", tools="none",
                                setting_sources="none"), "look", work)
-    assert got["progress"][0] == "MCP servers without tools in this run: claude.ai Box (needs-auth)"
+    assert got["progress"][0] == NOTE + "MCP servers without tools in this run: claude.ai Box (needs-auth)"
 
 
 @posix
@@ -904,10 +904,10 @@ def test_runs_that_use_chrome_take_turns_and_wait_without_their_time_running(cli
             return got, waited
 
     got, (text_then, progress_then, errors_then) = asyncio.run(run())
-    assert text_then == [] and errors_then == [] and "Waits for the run before it that uses Chrome to end" in progress_then
+    assert text_then == [] and errors_then == [] and NOTE + "Waits for the run before it that uses Chrome to end" in progress_then
     assert got["other"]["text"] and "uses Chrome" not in " ".join(got["other"]["progress"])
     assert json.loads(got["second"]["text"][0])["prompt"] == "look" and got["second"]["error"] == []
-    assert "Chrome is free: the run starts" in got["second"]["progress"]
+    assert NOTE + "Chrome is free: the run starts" in got["second"]["progress"]
 
 
 @posix
