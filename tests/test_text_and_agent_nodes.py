@@ -337,28 +337,51 @@ def make_agent(cli, work, name="a", **props):
     return node
 
 
+class Said(dict):
+    """What each output of an agent said (a list each), with 'error' and 'usage' read from its outcomes as they come."""
+
+    def __missing__(self, key):
+        outcomes = [json.loads(value) for value in self["outcome"]]
+        if key == "error":
+            return [outcome["error"] for outcome in outcomes if "error" in outcome]
+        if key == "usage":
+            return [json.dumps(outcome["usage"]) for outcome in outcomes if "usage" in outcome]
+        raise KeyError(key)
+
+
+def outputs_of(node) -> Said:
+    return Said({name: collect(port) for name, port in node.outputs.items()})
+
+
+def ask_run(node, prompt, session="", directory=None, options=None, dirs=None):
+    """One run asked for: the prompt alone, or the whole request as JSON."""
+    if not session and directory is None and options is None and dirs is None:
+        node.inputs["run"].dispatch(text(prompt))
+        return
+    request = {"prompt": prompt, **({"session": session} if session else {}), **({"directory": directory} if directory is not None else {})}
+    if options is not None:
+        try:
+            request["options"] = json.loads(options) if isinstance(options, str) else options
+        except ValueError:
+            request["options"] = options  # what cannot be read is refused by the node
+    if dirs is not None:
+        request["dirs"] = json.loads(dirs) if isinstance(dirs, str) else dirs
+    node.inputs["run"].dispatch(text(json.dumps(request)))
+
+
 def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None, options=None, dirs=None, named_dirs=None):
-    """One run from trigger to the end; returns what each output said."""
+    """One run from its request to its outcome; returns what each output said."""
 
     async def run():
         with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-secret-123", **(extra_env or {})}):
             node._do_activate()
-            got = {name: collect(port) for name, port in node.outputs.items()}
-            node.inputs["prompt"].dispatch(text(prompt))
-            if session:
-                node.inputs["session"].dispatch(text(session))
-            if directory is not None:
-                node.inputs["directory"].dispatch(text(directory))
-            if options is not None:
-                node.inputs["options"].dispatch(text(options if isinstance(options, str) else json.dumps(options)))
-            if dirs is not None:
-                node.inputs["dirs"].dispatch(text(dirs))
+            got = outputs_of(node)
             if named_dirs is not None:
                 node.inputs["named_dirs"].dispatch(text(named_dirs))
-            node.inputs["trigger"].dispatch(TRUE)
+            ask_run(node, prompt, session, directory, options, dirs)
             if wait is not None:
                 await wait(node, got)
-            await until(lambda: got["busy"][-1:] == [False] or (got["error"] and not got["busy"]))
+            await until(lambda: got["outcome"])
             node._do_finalize()
             return got
 
@@ -371,8 +394,9 @@ def test_agent_round_trip(cli, work, monkeypatch):
     node = make_agent(cli, work, system="Be brief.", model="m-1", max_budget_usd=0.5)
     got = run_agent(node, "summarize the project", work)
 
-    assert got["busy"] == [True, False] and got["error"] == []
+    assert len(got["outcome"]) == 1 and got["error"] == []
     report = json.loads(got["text"][0])
+    assert json.loads(got["outcome"][0])["text"] == got["text"][0]
     assert report["prompt"] == "summarize the project"
     assert pathlib.Path(report["cwd"]) == (work / "proj").resolve()
     # The child sees what pass_env names and nothing else of the engine's environment
@@ -445,7 +469,7 @@ def test_agent_directories_in_the_data_folder_and_no_setting_sources(cli, work, 
 
 
 @posix
-def test_dirs_give_the_next_runs_folders_inside_the_data_folder(cli, work, tmp_path):
+def test_dirs_give_the_run_folders_inside_the_data_folder(cli, work, tmp_path):
     data = tmp_path / "graphs" / "g.vng" / "data"
     (data / "inbox" / "job-1").mkdir(parents=True)
     node = make_agent(cli, work)
@@ -463,7 +487,7 @@ def test_dirs_give_the_next_runs_folders_inside_the_data_folder(cli, work, tmp_p
     assert added(with_dirs('["inbox/job-1", "inbox/job-2"]')) == [str((data / "inbox" / "job-1").resolve())]  # one that does not exist is left out
     assert added(with_dirs("[]")) == []
     wrong = with_dirs('["../../other.vng/data"]')
-    assert "not a path inside the data folder" in wrong["error"][0] and added(wrong) == []
+    assert "not a path inside the data folder" in wrong["error"][0] and wrong["text"] == []  # refused: no run
 
 
 @posix
@@ -483,7 +507,8 @@ def test_named_dirs_give_the_next_runs_folders_under_their_root(cli, work, tmp_p
     got = run_agent(node, "anything", work, named_dirs='["lib", "gone", "link", "lib/inner"]')
     assert added(got) == [str((work / "lib").resolve()), str((work / "lib" / "inner").resolve())]
     wrong = run_agent(node, "anything", work, named_dirs='["../elsewhere"]')
-    assert "not a name under the folder" in wrong["error"][0] and added(wrong) == []
+    # A wrong name is the node's, not a run's: said where its runs are watched; the run goes on with none
+    assert any("not a name under the folder" in line for line in wrong["progress"]) and added(wrong) == []
     # Without a root the input gives nothing
     plain = make_agent(cli, work)
     assert added(run_agent(plain, "anything", work, named_dirs='["lib"]')) == []
@@ -655,7 +680,7 @@ def test_agent_uses_only_the_named_tools_of_the_users_list(cli, work):
     for value in ("mcp__claude_ai_Box", None):
         got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", user_mcp_tools_only=named, tools="none"), "look", work,
                         extra_env={"MY_TOOLS": value} if value else None)
-        assert got["text"] == [] and got["busy"] == []
+        assert got["text"] == [] and got["session"] == []
         assert "MY_TOOLS lists none of the tools this node uses" in got["error"][-1]
 
 
@@ -701,7 +726,7 @@ def test_the_limits_an_event_states():
 def test_agent_refuses_what_would_undo_the_list_of_the_users_mcp_tools(cli, work):
     def refused(value=SLACK_READ, **props):
         got = run_agent(make_agent(cli, work, user_mcp_tools_env="MY_TOOLS", **props), "look", work, extra_env={"MY_TOOLS": value})
-        assert got["text"] == [] and got["busy"] == []
+        assert got["text"] == [] and got["session"] == []
         return got["error"][-1]
 
     # The value is the user's: it cannot give the agent a built-in tool
@@ -753,7 +778,7 @@ def run_asking(node, prompt, work, answer_with=None, extra_env=None):
     async def run():
         with environment.using({"WORK_ROOT": str(work), "AGENT_KEY": "sk-asking-secret", **(extra_env or {})}):
             node._do_activate()
-            got = {name: collect(port) for name, port in node.outputs.items()}
+            got = outputs_of(node)
             asked = []
 
             def on_ask(values):
@@ -766,9 +791,8 @@ def run_asking(node, prompt, work, answer_with=None, extra_env=None):
                         node.inputs["answer"].dispatch(text(json.dumps({"id": question["id"], **reply})))
 
             node.outputs["ask"].subscribe(id(asked), on_ask)
-            node.inputs["prompt"].dispatch(text(prompt))
-            node.inputs["trigger"].dispatch(TRUE)
-            await until(lambda: got["busy"][-1:] == [False] or (got["error"] and not got["busy"]), seconds=10)
+            node.inputs["run"].dispatch(text(prompt))
+            await until(lambda: got["outcome"], seconds=10)
             node._do_finalize()
             return got, asked
 
@@ -856,7 +880,7 @@ def test_an_agent_with_all_the_users_servers_asks_about_their_tools_and_runs_the
 def test_all_the_users_servers_are_refused_where_they_would_run_unasked_or_start_the_directorys(cli, work):
     def refused(**props):
         got = run_agent(make_agent(cli, work, user_servers=True, **props), "look", work)
-        assert got["text"] == [] and got["busy"] == []
+        assert got["text"] == [] and got["session"] == []
         return got["error"][-1]
 
     assert "permission_mode 'bypassPermissions' would run their tools unasked" in refused(permission_mode="bypassPermissions")
@@ -886,19 +910,16 @@ def test_runs_that_use_chrome_take_turns_and_wait_without_their_time_running(cli
             got = {}
             for node in (holder, second, other):
                 node._do_activate()
-                got[node.name] = {name: collect(port) for name, port in node.outputs.items()}
-            holder.inputs["prompt"].dispatch(text("sleep long"))
-            holder.inputs["trigger"].dispatch(TRUE)
+                got[node.name] = outputs_of(node)
+            holder.inputs["run"].dispatch(text("sleep long"))
             await asyncio.sleep(0.3)
-            second.inputs["prompt"].dispatch(text("look"))
-            second.inputs["trigger"].dispatch(TRUE)
-            other.inputs["prompt"].dispatch(text("look"))
-            other.inputs["trigger"].dispatch(TRUE)
-            await until(lambda: got["other"]["busy"][-1:] == [False])
+            second.inputs["run"].dispatch(text("look"))
+            other.inputs["run"].dispatch(text("look"))
+            await until(lambda: got["other"]["outcome"])
             await asyncio.sleep(1.0)  # longer than the second's time: it has not started, so it has not run out
             waited = (list(got["second"]["text"]), list(got["second"]["progress"]), list(got["second"]["error"]))
             holder.inputs["cancel"].dispatch(TRUE)
-            await until(lambda: got["second"]["busy"][-1:] == [False])
+            await until(lambda: got["second"]["outcome"])
             for node in (holder, second, other):
                 node._do_finalize()
             return got, waited
@@ -920,17 +941,15 @@ def test_a_run_cancelled_while_it_waits_for_chrome_ends_at_once_and_never_starts
             got = {}
             for node in (holder, waiting):
                 node._do_activate()
-                got[node.name] = {name: collect(port) for name, port in node.outputs.items()}
-            holder.inputs["prompt"].dispatch(text("sleep long"))
-            holder.inputs["trigger"].dispatch(TRUE)
+                got[node.name] = outputs_of(node)
+            holder.inputs["run"].dispatch(text("sleep long"))
             await asyncio.sleep(0.3)
-            waiting.inputs["prompt"].dispatch(text("look"))
-            waiting.inputs["trigger"].dispatch(TRUE)
+            waiting.inputs["run"].dispatch(text("look"))
             waiting.inputs["cancel"].dispatch(TRUE)
-            await until(lambda: got["waiting"]["busy"][-1:] == [False])
+            await until(lambda: got["waiting"]["outcome"])
             still = holder._run is not None
             holder.inputs["cancel"].dispatch(TRUE)
-            await until(lambda: got["holder"]["busy"][-1:] == [False])
+            await until(lambda: got["holder"]["outcome"])
             for node in (holder, waiting):
                 node._do_finalize()
             return got, still
@@ -1082,7 +1101,7 @@ def test_agent_gets_this_machines_folders_in_front_of_the_path(cli, work, monkey
 @posix
 def test_agent_says_what_to_set_when_the_cli_is_not_found(cli, work):
     got = run_agent(make_agent("fakeagent", work), "anything", work)
-    assert got["text"] == [] and got["busy"] == []  # refused before a run starts
+    assert got["text"] == [] and got["session"] == []  # refused before a run starts
     assert "'fakeagent' was not found on the PATH the agent gets" in got["error"][-1]
     assert "set the environment value AGENT_PATH to the PATH of a terminal" in got["error"][-1]
 
@@ -1099,7 +1118,7 @@ def check_agent(node, work, extra_env=None, answers=1):
     async def run():
         with environment.using({"WORK_ROOT": str(work), **(extra_env or {})}):
             node._do_activate()
-            got = {name: collect(port) for name, port in node.outputs.items()}
+            got = outputs_of(node)
             node.inputs["check"].dispatch(TRUE)
             await until(lambda: len(got["status"]) >= answers)
             await asyncio.sleep(0.05)  # nothing more is said
@@ -1107,7 +1126,7 @@ def check_agent(node, work, extra_env=None, answers=1):
             return got
 
     got = asyncio.run(run())
-    assert got["busy"] == [] and got["error"] == [] and got["session"] == []  # no run was started
+    assert got["outcome"] == [] and got["session"] == []  # no run was started
     assert len(got["status"]) == answers
     return json.loads(got["status"][-1])
 
@@ -1162,7 +1181,7 @@ def test_agent_declares_the_value_for_this_machines_folders():
 def test_agent_reports_failures_without_the_key(cli, work):
     node = make_agent(cli, work)
     got = run_agent(node, "fail now", work)
-    assert got["text"] == [] and got["busy"] == [True, False]
+    assert got["text"] == [] and len(got["session"]) == 1 and len(got["outcome"]) == 1
     assert "code 3" in got["error"][-1] and "something broke" in got["error"][-1]
 
     node = make_agent(cli, work)
@@ -1177,7 +1196,7 @@ def test_agent_says_why_a_run_ended_before_its_first_turn(cli, work):
     and the error carries it, where a caller looks for it to start anew (a 'fresh_on')."""
     node = make_agent(cli, work)
     got = run_agent(node, "go on", work, session="gone")
-    assert got["text"] == [] and got["busy"] == [True, False]
+    assert got["text"] == [] and len(got["session"]) == 1 and len(got["outcome"]) == 1
     assert got["error"] == ["error_during_execution: No conversation found with session ID: gone"]
     usage = json.loads(got["usage"][0])
     assert usage["session"] == "gone" and usage["cost_usd"] == 0 and usage["models"] == []
@@ -1211,13 +1230,14 @@ def test_agent_one_run_at_a_time_and_cancel(cli, work):
     async def interfere(node, got):
         await until(lambda: got["session"])
         await asyncio.sleep(0.3)  # the child has installed its signal handler
-        node.inputs["trigger"].dispatch(TRUE)
-        assert "in progress" in got["error"][-1]
+        node.inputs["run"].dispatch(text("sleep long"))
+        assert "in progress" in got["error"][-1]  # the run asked for meanwhile is refused: its own outcome
         node.inputs["cancel"].dispatch(TRUE)
+        await until(lambda: len(got["outcome"]) == 2)
 
     node = make_agent(cli, work)
     got = run_agent(node, "sleep long", work, wait=interfere)
-    assert got["text"] == [] and got["error"][-1] == "cancelled" and got["busy"] == [True, False]
+    assert got["text"] == [] and got["error"][-1] == "cancelled" and len(got["session"]) == 1 and len(got["outcome"]) == 2
 
 
 @posix
@@ -1226,15 +1246,14 @@ def test_agent_cancel_then_trigger_runs_when_the_cancelled_run_has_ended(cli, wo
         await until(lambda: got["session"])
         await asyncio.sleep(0.3)  # the child has installed its signal handler
         node.inputs["cancel"].dispatch(TRUE)
-        node.inputs["prompt"].dispatch(text("the next one"))
-        node.inputs["trigger"].dispatch(TRUE)  # e.g. the same job sent again: not refused
+        node.inputs["run"].dispatch(text("the next one"))  # e.g. the same job sent again: not refused
         await until(lambda: got["text"])
 
     node = make_agent(cli, work)
     got = run_agent(node, "sleep long", work, wait=replace)
-    # The cancelled run says nothing more (no usage, no 'cancelled'); busy stays true until the next one has ended
+    # The cancelled run says nothing more (no outcome): the one outcome is the next run's
     assert got["error"] == [] and [json.loads(t)["prompt"] for t in got["text"]] == ["the next one"]
-    assert len(got["usage"]) == 1 and got["busy"][-1] is False and False not in got["busy"][:-1]
+    assert len(got["outcome"]) == 1 and len(got["usage"]) == 1
 
 
 @posix
@@ -1243,16 +1262,16 @@ def test_agent_a_second_cancel_drops_the_run_asked_for(cli, work):
         await until(lambda: got["session"])
         await asyncio.sleep(0.3)
         node.inputs["cancel"].dispatch(TRUE)
-        node.inputs["trigger"].dispatch(TRUE)
+        node.inputs["run"].dispatch(text("sleep long"))
         node.inputs["cancel"].dispatch(TRUE)
 
     node = make_agent(cli, work)
     got = run_agent(node, "sleep long", work, wait=change_mind)
-    assert got["text"] == [] and got["error"] == ["cancelled"] and got["busy"] == [True, False]
+    assert got["text"] == [] and got["error"] == ["cancelled"] and len(got["session"]) == 1 and len(got["outcome"]) == 1
 
 
 @posix
-def test_agent_a_run_started_by_whoever_got_the_text_goes_on_busy(cli, work):
+def test_agent_a_run_asked_for_by_whoever_got_the_outcome_starts(cli, work):
     node = make_agent(cli, work)
     asked = []
 
@@ -1260,13 +1279,16 @@ def test_agent_a_run_started_by_whoever_got_the_text_goes_on_busy(cli, work):
         # As a step that hands over the next job while it reads the answer: the next run starts inside the dispatch
         if not asked:
             asked.append(True)
-            node.inputs["prompt"].dispatch(text("second"))
-            node.inputs["trigger"].dispatch(TRUE)
+            node.inputs["run"].dispatch(text("second"))
 
-    node.outputs["text"].subscribe(id(asked), next_run)
-    got = run_agent(node, "first", work)
+    node.outputs["outcome"].subscribe(id(asked), next_run)
+
+    async def second(node, got):
+        await until(lambda: len(got["outcome"]) == 2)
+
+    got = run_agent(node, "first", work, wait=second)
     assert [json.loads(t)["prompt"] for t in got["text"]] == ["first", "second"]
-    assert got["busy"] == [True, True, False] and got["error"] == []
+    assert len(got["session"]) == 2 and got["error"] == []
 
 
 @posix
@@ -1313,8 +1335,7 @@ def test_the_node_has_ended_when_its_child_has_left_and_the_one_after_it_finds_n
             records = in_a_graph_with_data(node, tmp_path)
             node._do_activate()
             session = collect(node.outputs["session"])
-            node.inputs["prompt"].dispatch(text("sleep long"))
-            node.inputs["trigger"].dispatch(TRUE)
+            node.inputs["run"].dispatch(text("sleep long"))
             await until(lambda: isinstance(recorded(records).get("a", {}).get("pid"), int))
             pid = recorded(records)["a"]["pid"]
             await asyncio.sleep(0.3)  # the child has installed its signal handler
@@ -1359,16 +1380,15 @@ def test_a_child_an_engine_that_was_killed_left_is_ended_off_the_event_loop_befo
             node = make_agent(cli, work)
             records = in_a_graph_with_data(node, tmp_path)
             records.write_text(json.dumps({"a": {"pid": left.pid, "started": process_start(left.pid)}}), encoding="utf-8")
-            got = {name: collect(port) for name, port in node.outputs.items()}
+            got = outputs_of(node)
             node.outputs["text"].subscribe(1, lambda values: happened.append("the run's child answered"))
 
             began = time.monotonic()
             node._do_activate()
-            node.inputs["prompt"].dispatch(text("anything"))
-            node.inputs["trigger"].dispatch(TRUE)  # asked for at once, as when a graph starts
+            node.inputs["run"].dispatch(text("anything"))  # asked for at once, as when a graph starts
             took = time.monotonic() - began
-            at_once = (list(got["busy"]), len(got["session"]))
-            await until(lambda: got["busy"][-1:] == [False])
+            at_once = (len(got["outcome"]), len(got["session"]))
+            await until(lambda: got["outcome"])
             at_end = recorded(records)
             node._do_finalize()
             await node.wait_finalized()
@@ -1380,7 +1400,7 @@ def test_a_child_an_engine_that_was_killed_left_is_ended_off_the_event_loop_befo
     finally:
         left.kill()
     assert took < 0.25  # activate did not wait for the OS
-    assert at_once == ([True], 1) and errors == []  # the run is under way as any other
+    assert at_once == (0, 1) and errors == []  # the run is under way as any other
     assert happened == ["off the event loop", "the left child is ended", "the run's child answered"]
     assert at_end == {}
 
@@ -1448,7 +1468,7 @@ def test_settings_placeholders_take_the_rule_form_in_permission_rules():
 
 
 @posix
-def test_options_choose_the_model_and_effort_of_the_next_runs(cli, work):
+def test_options_choose_the_model_and_effort_of_the_run(cli, work):
     node = make_agent(cli, work, model="m-prop", effort="low", max_budget_usd=0.5)
     flag = lambda argv, name: argv[argv.index(name) + 1] if name in argv else None
     chosen = run_agent(node, "go", work, options={"model": "m-opt", "effort": "high", "max_budget_usd": 2, "fallback_model": "m-fb", "timeout_s": 30})
@@ -1460,10 +1480,9 @@ def test_options_choose_the_model_and_effort_of_the_next_runs(cli, work):
     plain = run_agent(node, "go", work, options={})
     argv = json.loads(plain["text"][0])["argv"]
     assert (flag(argv, "--model"), flag(argv, "--effort"), flag(argv, "--max-budget-usd"), flag(argv, "--fallback-model")) == ("m-prop", "low", "0.5", None)
-    # A value the CLI does not take: said, and the properties are used
+    # A value the CLI does not take: the run is refused, and says why
     wrong = run_agent(node, "go", work, options={"effort": "huge"})
-    assert "effort 'huge'" in wrong["error"][0]
-    assert flag(json.loads(wrong["text"][0])["argv"], "--effort") == "low"
+    assert "effort 'huge'" in wrong["error"][0] and wrong["text"] == [] and wrong["session"] == []
     with pytest.raises(ValueError, match="effort"):
         node.set_properties({"effort": "huge"})
     # A run stopped at its cost limit says so

@@ -41,7 +41,6 @@ import sysconfig
 import threading
 import uuid
 
-import numpy as np
 
 from nonoha_core import environment
 from nonoha_core.data_type import PropertyDataType
@@ -50,7 +49,7 @@ from nonoha_core.port import PortValue
 
 from . import asking
 from .agent_process import AgentProcess, cli_mcp_servers, cli_version, end_leftover
-from .nodes import ANY, BOOL, STR, _in, _out, _text
+from .nodes import ANY, STR, _in, _out, _text
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +110,7 @@ _OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_mode
 
 
 def run_options(raw) -> dict:
-    """The 'options' input as a dict of known keys with checked values; raises ValueError."""
+    """A run's options as a dict of known keys with checked values; raises ValueError."""
     value = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
     if not isinstance(value, dict):
         raise ValueError("options must be a JSON object")
@@ -131,6 +130,39 @@ def run_options(raw) -> dict:
                 raise ValueError(f"options: {key} must be positive")
             options[key] = number
     return options
+
+
+_RUN_KEYS = ("prompt", "session", "directory", "options", "dirs")
+
+
+def run_request(raw) -> dict:
+    """A run as 'run' asks for it: a text is its prompt; JSON (an object) is its whole request {prompt, session?,
+    directory?, options?, dirs?}. Each value checked; raises ValueError."""
+    text = str(raw or "")
+    if text.lstrip().startswith("{"):
+        try:
+            value = json.loads(text)
+        except ValueError as e:
+            raise ValueError(f"run: not a JSON object ({e})") from None
+        if not isinstance(value, dict):
+            raise ValueError("run: not a JSON object")
+        unknown = sorted(set(value) - set(_RUN_KEYS))
+        if unknown:
+            raise ValueError(f"run: unknown {unknown} (known: {list(_RUN_KEYS)})")
+    else:
+        value = {"prompt": text}
+    prompt = str(value.get("prompt") or "")
+    if not prompt.strip():
+        raise ValueError("run: no prompt")
+    dirs = value.get("dirs") or []
+    if not isinstance(dirs, list) or not all(isinstance(path, str) and path for path in dirs):
+        raise ValueError("run: dirs must be a list of paths")
+    for path in dirs:
+        parts = pathlib.PurePosixPath(path).parts
+        if pathlib.PurePosixPath(path).is_absolute() or ".." in parts or not parts:
+            raise ValueError(f"run: dirs: {path!r} is not a path inside the data folder")
+    return {"prompt": prompt, "session": str(value.get("session") or ""), "directory": str(value.get("directory") or ""),
+            "options": run_options(value.get("options") or {}), "dirs": list(dirs)}
 
 
 def _names(text) -> list[str]:
@@ -294,9 +326,10 @@ class AgentTaskNode(BaseNode):
         return NodeDoc(
             description=(
                 "Runs an agent CLI (Claude Code: the 'claude' command the user installed) on a "
-                "working directory with a prompt and outputs its result. One run at a time: a "
-                "trigger while a run is in progress is refused, except while a cancelled run stops: then the run "
-                "starts when that one has ended, and the cancelled one gives no usage and no error. The CLI and the commands it runs are looked up "
+                "working directory with a prompt and outputs its result. One run is asked for with one value on 'run' (a prompt, or "
+                "a run's whole request as JSON) and ends with one 'outcome'. One run at a time: a run asked for while one is in "
+                "progress is refused, except while a cancelled run stops: then the run "
+                "starts when that one has ended, and the cancelled one gives no outcome. The CLI and the commands it runs are looked up "
                 "in the folders of the environment value 'path_env' names, then on the engine's PATH. By default the agent reads files in "
                 "the working directory and 'add_dirs' and changes nothing. The child process gets only the "
                 "environment values named in 'pass_env'; its settings come from 'setting_sources' "
@@ -310,36 +343,35 @@ class AgentTaskNode(BaseNode):
             ),
             category="AI",
             inputs={
-                "prompt": "The task (the latest one is sent on 'trigger')",
-                "session": "Session id to continue; empty = a new session (a session is continued in the directory it was started in)",
-                "directory": "Directory of the next run, a path under 'working_directory'; empty = 'working_directory' itself",
-                "options": "What the next runs use instead of the properties, as JSON {model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}; the latest value holds ({} = the properties)",
-                "dirs": "Folders the next runs may also use, as a JSON list of paths inside the graph's data folder (e.g. [\"inbox/job-1\"]); one that does not exist is left out; the latest value holds ([] = none)",
+                "run": (
+                    "Start a run now. A text is its prompt (a new session, the properties). JSON is the run's whole request: "
+                    "{prompt, session? (to continue; a session is continued in the directory it was started in), directory? (a "
+                    "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?} "
+                    "instead of the properties), dirs? (folders the run may also use: paths inside the graph's data folder, e.g. "
+                    "[\"inbox/job-1\"]; one that does not exist is left out)}. Nothing is kept from one run to the next"
+                ),
                 "named_dirs": (
                     "Folders the next runs may also use, as a JSON list of names under the folder of 'named_dirs_env' (e.g. "
                     "[\"other_project\"]); one that does not exist, or leads outside that folder, is left out; the latest value "
                     "holds ([] = none)"
                 ),
-                "trigger": "Any value: start a run now",
-                "cancel": "Any value: stop the run in progress ('cancelled' goes to 'error', unless a trigger comes before it has ended) and a run asked for meanwhile",
+                "cancel": "Any value: stop the run in progress (its outcome says 'cancelled', unless a run is asked for before it has ended) and a run asked for meanwhile",
                 "check": "Any value: say on 'status' whether the CLI is there, without a run",
                 "answer": "With 'ask': the answer to a question of 'ask', as JSON {id, allow, message?}; answers to other ids are left alone",
             },
             outputs={
-                "text": "The agent's result",
+                "text": "The agent's result (also in 'outcome')",
+                "outcome": (
+                    "How the run ended, one JSON a run: {session, text} or {session?, error}, with 'usage' when the CLI ran: its "
+                    "cost, turns and duration, the model it ran ('model', and 'models' when it used more), the effort asked for, "
+                    "the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call said), "
+                    "'stopped_by': 'budget' when it reached its cost limit, 'context_tokens' and 'context_max_tokens' (how large "
+                    "the conversation's context was at the run's last request and at its largest; a helper agent's not counted), "
+                    "'limits' (the account's usage limits as the CLI last said them: {status, resets_at, windows: "
+                    "{five_hour|seven_day: {utilization, resets_at, status}}})"
+                ),
                 "session": "Session id of the run (sent when the run starts)",
                 "progress": f"What the agent is doing, one short line at a time: its words, its operations ('<Tool>: <first value>'), and what this node says of the run, beginning '{NOTE}'",
-                "usage": (
-                    "Cost, turns and duration of the run, the model the CLI ran ('model', and 'models' when it used more), the effort "
-                    "asked for, the tools it called ('tools': {name: [calls, failures]}, and 'tool_error': what the last failed call "
-                    "said), 'stopped_by': 'budget' when the run reached its cost limit, 'context_tokens' and 'context_max_tokens': how "
-                    "large the conversation's context was at the run's last request and at its largest (a helper agent's not counted), "
-                    "and 'limits': the account's usage limits as "
-                    "the CLI last said them ({status, resets_at, windows: {five_hour|seven_day: {utilization, resets_at, status}}}), "
-                    "as JSON. Sent when the run ends, before 'text' or 'error'"
-                ),
-                "busy": "True while a run is in progress",
-                "error": "Why the last run gave no result",
                 "ask": (
                     "With 'ask': a tool call of the run that needs permission, as JSON {id, state: 'open', tool, input, session, "
                     "node}; the run waits for 'answer'. {id, state: 'closed', why} when no answer is needed any more"
@@ -522,23 +554,18 @@ class AgentTaskNode(BaseNode):
 
     def __init__(self, name: str):
         super().__init__(name, "AgentTask")
-        _in(self, "prompt", STR, self._on_prompt)
-        _in(self, "session", STR, self._on_session)
-        _in(self, "directory", STR, self._on_directory)
-        _in(self, "options", STR, self._on_options)
-        _in(self, "dirs", STR, self._on_dirs)
+        _in(self, "run", STR, self._on_run)
         _in(self, "named_dirs", STR, self._on_named_dirs)
-        _in(self, "trigger", ANY, self._on_trigger)
         _in(self, "cancel", ANY, self._on_cancel)
         _in(self, "check", ANY, self._on_check)
         _in(self, "answer", STR, self._on_answer)
-        self._outs = {name: _out(self, name, STR) for name in ("text", "session", "progress", "usage", "error", "status", "ask")}
-        self._outs["busy"] = _out(self, "busy", BOOL)
+        self._outs = {name: _out(self, name, STR) for name in ("text", "outcome", "session", "progress", "status", "ask")}
+        # The run asked for (its 'run' value): nothing of one run is kept for the next
         self._prompt = ""
         self._session = ""
-        self._under = ""  # the 'directory' input: where under the working directory the next run is
-        self._options: dict = {}  # the 'options' input: what the next run uses instead of the properties
-        self._dirs: list[str] = []  # the 'dirs' input: folders inside the data folder the next run may also use
+        self._under = ""  # where under the working directory the run is
+        self._options: dict = {}  # what the run uses instead of the properties
+        self._dirs: list[str] = []  # folders inside the data folder the run may also use
         self._named: list[str] = []  # the 'named_dirs' input: names under the folder of 'named_dirs_env'
         self._run_options: dict = {}  # what the run in progress was started with
         self._run_model = ""  # the model the CLI said it runs (its first event)
@@ -597,35 +624,28 @@ class AgentTaskNode(BaseNode):
 
     # -- inputs ----------------------------------------------------------------
 
-    def _on_prompt(self, values: list[PortValue]):
-        self._prompt = str(values[0][-1])
-
-    def _on_session(self, values: list[PortValue]):
-        self._session = str(values[0][-1])
-
-    def _on_directory(self, values: list[PortValue]):
-        self._under = str(values[0][-1])
-
-    def _on_options(self, values: list[PortValue]):
+    def _on_run(self, values: list[PortValue]):
+        """One run asked for: a prompt, or the run's whole request as JSON (run_request). Nothing of the run before is
+        kept. A request that cannot be read ends in its outcome, with no run."""
         try:
-            self._options = run_options(str(values[0][-1]))
+            request = run_request(str(values[0][-1]))
         except ValueError as e:
-            self._options = {}
-            self._error(f"{e}: the next run uses the node's properties")
-
-    def _on_dirs(self, values: list[PortValue]):
-        try:
-            given = json.loads(str(values[0][-1]) or "[]")
-            if not isinstance(given, list) or not all(isinstance(path, str) and path for path in given):
-                raise ValueError("dirs must be a JSON list of paths")
-            for path in given:
-                parts = pathlib.PurePosixPath(path).parts
-                if pathlib.PurePosixPath(path).is_absolute() or ".." in parts or not parts:
-                    raise ValueError(f"dirs: {path!r} is not a path inside the data folder")
-            self._dirs = list(given)
-        except ValueError as e:
-            self._dirs = []
-            self._error(f"{e}: the next run uses no extra folders")
+            self._fail(str(e))
+            return
+        self._prompt, self._session, self._under = request["prompt"], request["session"], request["directory"]
+        self._options, self._dirs = request["options"], request["dirs"]
+        if self._loop is None:
+            self._fail("not running (node is not active)")
+            return
+        if self._run is not None:
+            if self._reason == "cancelled":
+                # Cancel, then run again (e.g. the same job sent again): the run starts when the cancelled one has
+                # ended, with this request; the cancelled one says nothing more
+                self._next = True
+                return
+            self._fail("a run is in progress (cancel it first)")
+            return
+        self._start()
 
     def _on_named_dirs(self, values: list[PortValue]):
         try:
@@ -639,7 +659,7 @@ class AgentTaskNode(BaseNode):
             self._named = list(given)
         except ValueError as e:
             self._named = []
-            self._error(f"{e}: the next run uses no named folders")
+            self._warn(f"{e}: the next runs use no named folders")
 
     def _named_dirs(self) -> list[pathlib.Path]:
         """The 'named_dirs' input's folders that exist, each strictly inside the folder of 'named_dirs_env' (a link
@@ -727,25 +747,8 @@ class AgentTaskNode(BaseNode):
         self._outs["status"].dispatch(_text(json.dumps(status)))
         self._flush()
 
-    def _on_trigger(self, values: list[PortValue]):
-        if self._loop is None:
-            self._error("not running (node is not active)")
-            return
-        if self._run is not None:
-            if self._reason == "cancelled":
-                # Cancel, then run again (e.g. the same job sent again): the run starts when the cancelled one has
-                # ended, with the prompt, session and options given by then; the cancelled one says nothing more
-                self._next = True
-                return
-            self._error("a run is in progress (cancel it first)")
-            return
-        self._start()
-
     def _start(self):
-        """A run with the inputs given so far (from a trigger, or when the cancelled run before it has ended)."""
-        if not self._prompt:
-            self._error("no prompt received yet")
-            return
+        """The run asked for (on 'run', or when the cancelled run before it has ended)."""
         try:
             cwd_path = self._run_directory()
             self._require_apart_from_data(cwd_path, "the working directory")
@@ -783,7 +786,7 @@ class AgentTaskNode(BaseNode):
             if self._asking is not None:
                 self._asking.close(tell=False)
                 self._asking = None
-            self._error(str(e))
+            self._fail(str(e))
             return
         self._run_session, self._result, self._reason = session, None, ""
         self._tool_names, self._tool_counts, self._tool_error = {}, {}, ""
@@ -804,9 +807,8 @@ class AgentTaskNode(BaseNode):
         waits = self._line_up_for_chrome()
         if not waits:
             self._timer = self._loop.call_later(self._timeout_s, self._on_timeout)
-        # Inside the trigger's dispatch: its originator commits these
+        # Inside the run's dispatch: its originator commits these
         self._outs["session"].dispatch(_text(session))
-        self._outs["busy"].dispatch([np.array([True])])
         if waits:
             self._outs["progress"].dispatch(_text(NOTE + "Waits for the run before it that uses Chrome to end"))
         tools_env = str(self.properties["user_mcp_tools_env"])
@@ -1188,15 +1190,14 @@ class AgentTaskNode(BaseNode):
         self._forget_child()
         self._leave_chrome()
         if self._next:
-            # It was cancelled and a run was asked for meanwhile: neither its usage nor its 'cancelled' goes out (the
-            # one who cancelled it asked for the next run), and busy stays true when the next one starts
+            # It was cancelled and a run was asked for meanwhile: its outcome does not go out (the one who cancelled it
+            # asked for the next run)
             self._next = False
             self._start()
-            if self._run is None:  # the next run could not start: its error went out
-                self._outs["busy"].dispatch([np.array([False])])
             self._flush()
             return
         result = self._result
+        usage = None
         if result is not None:
             # The models that ran, as the CLI says (a fallback or the user's settings may differ from what was asked)
             ran = [str(name) for name in (result.get("modelUsage") or {})] or ([self._run_model] if self._run_model else [])
@@ -1218,14 +1219,12 @@ class AgentTaskNode(BaseNode):
                 usage["limits"] = self._run_limits
             if "budget" in str(result.get("subtype") or ""):
                 usage["stopped_by"] = "budget"  # the run reached its cost limit: trying it again the same way spends it again
-            self._outs["usage"].dispatch(_text(json.dumps(usage)))
         if result is not None and not result.get("is_error") and not self._reason:
-            self._outs["text"].dispatch(_text(str(result.get("result") or "")))
+            said = str(result.get("result") or "")
+            self._outs["outcome"].dispatch(_text(json.dumps({"session": usage["session"], "text": said, "usage": usage})))
+            self._outs["text"].dispatch(_text(said))
         else:
-            self._error(self._failure(code, stderr, stopped, result))
-        if self._run is None:
-            # Not when the one who got the text or the error started the next run meanwhile: that one is busy
-            self._outs["busy"].dispatch([np.array([False])])
+            self._fail(self._failure(code, stderr, stopped, result), usage)
         self._flush()
 
     # -- questions about tool calls (on the event loop) ---------------------------------
@@ -1346,10 +1345,18 @@ class AgentTaskNode(BaseNode):
             text = text.replace(secret, "***")
         return text
 
-    def _error(self, message: str):
+    def _fail(self, message: str, usage: dict | None = None):
+        """The run asked for ends without a result: its outcome says why (and what it used, when the CLI ran)."""
         message = self._masked(message)
         logger.warning("%s: %s", self.name, message)
-        self._outs["error"].dispatch(_text(message))
+        session = (usage or {}).get("session") or self._run_session
+        self._outs["outcome"].dispatch(_text(json.dumps({**({"session": session} if session else {}), "error": message, **({"usage": usage} if usage else {})})))
+
+    def _warn(self, message: str):
+        """What is wrong with what the node was given, not with a run: said where its runs are watched."""
+        message = self._masked(message)
+        logger.warning("%s: %s", self.name, message)
+        self._outs["progress"].dispatch(_text(NOTE + message))
 
     def _flush(self):
         if self.parent_graph is not None:

@@ -96,15 +96,21 @@ To use different keys within one workspace, give each node its own name in
 
 AgentTask starts the `claude` command (Claude Code) that you installed, as it
 is: the plugin does not bundle or modify it. One run is one child process
-(`claude -p`); the prompt goes to its standard input, and `text`, `session`,
-`progress`, `usage`, `busy` and `error` report the run. One run at a time: a
-`trigger` during a run is refused, `cancel` stops it (the CLI gets the time of
+(`claude -p`) and is asked for with one value on `run`: a text is its prompt
+(a new session, the properties), and JSON is the run's whole request
+`{prompt, session?, directory?, options?, dirs?}`. Nothing is kept from one run
+to the next, so a run never depends on the order values came in. The prompt
+goes to the child's standard input; `session` (as the run starts) and
+`progress` report the run, and one `outcome` ends it: `{session, text, usage}`
+or `{session?, error, usage?}` (`text` also carries the result alone, for a
+graph wired by hand). One run at a time: a run asked for during a run is
+refused (its own outcome says so), `cancel` stops it (the CLI gets the time of
 `stop_grace_s` to finish its turn). When the node is removed or its graph is
 stopped during a run, the CLI is stopped the same way, and the node has
 ended when the CLI has left: an engine that waits for a node's end
 (nonoha-engine 1.3) starts the graph again only then, so two runs never
-share a session. A session id on `session` continues that
-session. A path on `directory` makes the next run work in that directory
+share a session. A request's `session` continues that
+session. A request's `directory` makes the run work in that directory
 under `working_directory` (one node, one directory per case); a path that
 leads out of it is refused.
 
@@ -222,14 +228,13 @@ What the agent may do is set on the node, not left to the prompt:
 | `timeout_s`, `max_budget_usd` | The limits of one run |
 | `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |
 
-What a run uses can also come from the graph, run by run: the `options` input
-takes `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}` (JSON).
-Like `prompt` and `session`, the latest value is what the next run uses; `{}`
-goes back to the properties. `fallback_model` is passed as
-`--fallback-model` (the model the CLI turns to when the first one cannot be
+What a run uses can also come from the graph, run by run: a request's
+`options` is `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}`
+in place of the properties (none = the properties). `fallback_model` is passed
+as `--fallback-model` (the model the CLI turns to when the first one cannot be
 used). A value the node does not take (an effort that is not one of the five,
-a key it does not know) is said on `error`, and the run goes on with the
-properties. `usage` says what ran: `model`, `models` (every model the CLI
+a key it does not know) refuses the run, and its outcome says why. The
+outcome's `usage` says what ran: `model`, `models` (every model the CLI
 used in the run, for example after a fallback), the `effort`, the tools it
 called (`tools`: `{name: [calls, failures]}`, and `tool_error`: what the last
 failed call said, without the values the node keeps secret), and
@@ -237,14 +242,14 @@ failed call said, without the values the node keeps secret), and
 the account's usage limits as the CLI last said them in the run (from its
 `rate_limit_event`, or from the error of a run the limit refused):
 `{status, resets_at, type, windows: {five_hour|seven_day: {utilization,
-resets_at, status}}}`, left out when the CLI said nothing of them. It is sent when
-the run ends, before `text` or `error`: a node that receives both can tell an
-answer written without its tools (a tool that failed, a connector that needs
-signing in again) from one that used them.
+resets_at, status}}}`, left out when the CLI said nothing of them. With the
+text or the error in the same outcome, whoever reads it can tell an answer
+written without its tools (a tool that failed, a connector that needs signing
+in again) from one that used them.
 
-The `dirs` input gives the next runs more folders to use, inside the graph's
-data folder only (a JSON list of paths such as `["inbox/job-1"]`; one that
-does not exist is left out; the latest value holds, `[]` = none). They are
+A request's `dirs` gives the run more folders to use, inside the graph's
+data folder only (a list of paths such as `["inbox/job-1"]`; one that does not
+exist is left out; one outside the data folder refuses the run). They are
 added as `--add-dir` like `add_dirs`, for one case at a time (for example the
 files given with one job).
 
@@ -252,7 +257,8 @@ The `named_dirs` input gives the next runs folders by name under the folder an
 environment value names (`named_dirs_env`), for example the work folders of the
 projects related to this one (`["lib"]` is `$DESK_WORK_ROOT/lib`). A name is a
 relative path without `..`; one that does not exist, or a link that leads
-outside that folder, is left out; the latest value holds, `[]` = none. With
+outside that folder, is left out; the latest value holds, `[]` = none (a value
+that cannot be read is said on `progress`, and the runs use none). With
 `named_dirs_env` empty the input gives nothing. To give every folder there to
 every run, write `${named}/*` in `add_dirs`.
 
