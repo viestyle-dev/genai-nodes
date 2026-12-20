@@ -132,12 +132,26 @@ def run_options(raw) -> dict:
     return options
 
 
-_RUN_KEYS = ("prompt", "session", "directory", "options", "dirs")
+_RUN_KEYS = ("prompt", "session", "directory", "options", "dirs", "schema")
+_SCHEMA_CHARS = 64_000  # the JSON Schema of a run's answer, at most (it goes on the command line)
+
+
+def run_schema(raw) -> dict | None:
+    """The JSON Schema a run's answer must follow (the CLI's --json-schema: it keeps the answer to the form and
+    returns it as 'structured_output'), as a dict, or None; raises ValueError."""
+    if raw in (None, "", {}):
+        return None
+    value = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(value, dict) or value.get("type") != "object":
+        raise ValueError("schema must be a JSON Schema of an object (type: object)")
+    if len(json.dumps(value, ensure_ascii=False)) > _SCHEMA_CHARS:
+        raise ValueError(f"schema is longer than {_SCHEMA_CHARS} characters")
+    return value
 
 
 def run_request(raw) -> dict:
     """A run as 'run' asks for it: a text is its prompt; JSON (an object) is its whole request {prompt, session?,
-    directory?, options?, dirs?}. Each value checked; raises ValueError."""
+    directory?, options?, dirs?, schema?}. Each value checked; raises ValueError."""
     text = str(raw or "")
     if text.lstrip().startswith("{"):
         try:
@@ -161,8 +175,12 @@ def run_request(raw) -> dict:
         parts = pathlib.PurePosixPath(path).parts
         if pathlib.PurePosixPath(path).is_absolute() or ".." in parts or not parts:
             raise ValueError(f"run: dirs: {path!r} is not a path inside the data folder")
+    try:
+        schema = run_schema(value.get("schema"))
+    except ValueError as e:
+        raise ValueError(f"run: {e}") from None
     return {"prompt": prompt, "session": str(value.get("session") or ""), "directory": str(value.get("directory") or ""),
-            "options": run_options(value.get("options") or {}), "dirs": list(dirs)}
+            "options": run_options(value.get("options") or {}), "dirs": list(dirs), "schema": schema}
 
 
 def _names(text) -> list[str]:
@@ -348,7 +366,8 @@ class AgentTaskNode(BaseNode):
                     "{prompt, session? (to continue; a session is continued in the directory it was started in), directory? (a "
                     "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?} "
                     "instead of the properties), dirs? (folders the run may also use: paths inside the graph's data folder, e.g. "
-                    "[\"inbox/job-1\"]; one that does not exist is left out)}. Nothing is kept from one run to the next"
+                    "[\"inbox/job-1\"]; one that does not exist is left out), schema? (a JSON Schema of an object: the CLI keeps "
+                    "the answer to that form, and the answer's text is that object as JSON)}. Nothing is kept from one run to the next"
                 ),
                 "named_dirs": (
                     "Folders the next runs may also use, as a JSON list of names under the folder of 'named_dirs_env' (e.g. "
@@ -566,6 +585,7 @@ class AgentTaskNode(BaseNode):
         self._under = ""  # where under the working directory the run is
         self._options: dict = {}  # what the run uses instead of the properties
         self._dirs: list[str] = []  # folders inside the data folder the run may also use
+        self._schema: dict | None = None  # the JSON Schema its answer follows (the CLI's --json-schema), or none
         self._named: list[str] = []  # the 'named_dirs' input: names under the folder of 'named_dirs_env'
         self._run_options: dict = {}  # what the run in progress was started with
         self._run_model = ""  # the model the CLI said it runs (its first event)
@@ -633,7 +653,7 @@ class AgentTaskNode(BaseNode):
             self._fail(str(e))
             return
         self._prompt, self._session, self._under = request["prompt"], request["session"], request["directory"]
-        self._options, self._dirs = request["options"], request["dirs"]
+        self._options, self._dirs, self._schema = request["options"], request["dirs"], request["schema"]
         if self._loop is None:
             self._fail("not running (node is not active)")
             return
@@ -1087,6 +1107,10 @@ class AgentTaskNode(BaseNode):
             argv += ["--max-budget-usd", f"{budget:g}"]
         if self._options.get("fallback_model"):
             argv += ["--fallback-model", self._options["fallback_model"]]
+        if self._schema:
+            # The answer's form kept by the CLI, not by the model's care (2026-12-20: answers asked for in words came
+            # back in prose after reading files, and the step could not read them)
+            argv += ["--json-schema", json.dumps(self._schema, ensure_ascii=False)]
         sources = _names(p["setting_sources"])
         if sources:
             argv += ["--setting-sources", "" if sources == ["none"] else ",".join(sources)]
@@ -1223,7 +1247,9 @@ class AgentTaskNode(BaseNode):
             if "budget" in str(result.get("subtype") or ""):
                 usage["stopped_by"] = "budget"  # the run reached its cost limit: trying it again the same way spends it again
         if result is not None and not result.get("is_error") and not self._reason:
-            said = str(result.get("result") or "")
+            # A run asked for a form answers with it ('structured_output', checked by the CLI): that is its text
+            structured = result.get("structured_output")
+            said = json.dumps(structured, ensure_ascii=False) if self._schema and isinstance(structured, dict) else str(result.get("result") or "")
             self._outs["outcome"].dispatch(_text(json.dumps({"session": usage["session"], "text": said, "usage": usage})))
             self._outs["text"].dispatch(_text(said))
         else:

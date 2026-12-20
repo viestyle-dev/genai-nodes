@@ -292,6 +292,13 @@ if word == "limit":
     emit({{"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your 5-hour limit",
           "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
     sys.exit(1)
+if word == "form":
+    # With --json-schema the CLI's result carries the answer in the form as 'structured_output' (its 'result' the words)
+    schema = json.loads(argv[argv.index("--json-schema") + 1]) if "--json-schema" in argv else None
+    emit({{"type": "result", "subtype": "success", "is_error": False, "result": "はい、読みました。ふつうの文の答えです。",
+          **({{"structured_output": {{"verdict": "pass", "keys": sorted(schema.get("properties", {{}}))}}}} if schema else {{}}),
+          "session_id": session, "total_cost_usd": 0.01, "num_turns": 1, "duration_ms": 1}})
+    sys.exit(0)
 if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
@@ -353,8 +360,11 @@ def outputs_of(node) -> Said:
     return Said({name: collect(port) for name, port in node.outputs.items()})
 
 
-def ask_run(node, prompt, session="", directory=None, options=None, dirs=None):
+def ask_run(node, prompt, session="", directory=None, options=None, dirs=None, schema=None):
     """One run asked for: the prompt alone, or the whole request as JSON."""
+    if schema is not None:
+        node.inputs["run"].dispatch(text(json.dumps({"prompt": prompt, "schema": schema})))
+        return
     if not session and directory is None and options is None and dirs is None:
         node.inputs["run"].dispatch(text(prompt))
         return
@@ -369,7 +379,7 @@ def ask_run(node, prompt, session="", directory=None, options=None, dirs=None):
     node.inputs["run"].dispatch(text(json.dumps(request)))
 
 
-def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None, options=None, dirs=None, named_dirs=None):
+def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directory=None, options=None, dirs=None, named_dirs=None, schema=None):
     """One run from its request to its outcome; returns what each output said."""
 
     async def run():
@@ -378,7 +388,7 @@ def run_agent(node, prompt, work, session="", wait=None, extra_env=None, directo
             got = outputs_of(node)
             if named_dirs is not None:
                 node.inputs["named_dirs"].dispatch(text(named_dirs))
-            ask_run(node, prompt, session, directory, options, dirs)
+            ask_run(node, prompt, session, directory, options, dirs, schema)
             if wait is not None:
                 await wait(node, got)
             await until(lambda: got["outcome"])
@@ -1527,3 +1537,21 @@ def test_a_channel_closed_while_its_server_starts_leaves_the_loop_serving_the_ne
         return got
 
     assert asyncio.run(go()) == b"hello"
+
+
+
+@posix
+def test_a_run_asked_for_a_form_gives_the_clis_checked_answer(cli, work):
+    """2026-12-20: answers asked for in words came back in prose after reading files, and the step could not read them.
+    The form goes to the CLI (--json-schema), which keeps the answer to it: that object is the run's text."""
+    node = make_agent(cli, work)
+    schema = {"type": "object", "properties": {"verdict": {"type": "string", "enum": ["pass", "fail"]}}, "required": ["verdict"]}
+    got = run_agent(node, "form", work, schema=schema)
+    assert json.loads(got["text"][0]) == {"verdict": "pass", "keys": ["verdict"]}
+    assert json.loads(json.loads(got["outcome"][0])["text"]) == {"verdict": "pass", "keys": ["verdict"]}
+    # Without a form, the words as they are
+    plain = run_agent(node, "form", work)
+    assert plain["text"][0] == "はい、読みました。ふつうの文の答えです。"
+    # A form that is no object's is refused before any run
+    with pytest.raises(ValueError, match="schema must be a JSON Schema of an object"):
+        agent_nodes.run_request(json.dumps({"prompt": "x", "schema": {"type": "string"}}))
