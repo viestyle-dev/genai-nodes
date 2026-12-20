@@ -990,7 +990,10 @@ class AgentTaskNode(BaseNode):
 
     def _child_env(self, user_servers: bool = False) -> tuple[dict[str, str], list[str]]:
         """The environment the child gets, and the values in it that must not be shown."""
-        env = {}
+        # The CLI's own memory (notes it keeps per working folder, outside whatever drives it) stays off: what an agent
+        # should keep is its driver's to keep where every other agent reads it (ai_desk 2026-12-20: a rule the owner
+        # gave was written to the CLI's memory of one work folder, which no other agent and no page ever read)
+        env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
         if user_servers:
             # The CLI fetches the account's servers while it starts and does not wait for them by itself:
             # the first request then leaves without their tools (seen with 2.1.330). This makes it wait.

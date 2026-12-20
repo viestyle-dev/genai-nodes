@@ -1425,6 +1425,15 @@ def test_a_record_of_a_child_that_is_gone_is_taken_back(cli, work, tmp_path):
     assert asyncio.run(run()) == {"other": {"pid": None, "started": ""}}  # another node's record is its own
 
 
+def test_an_agent_keeps_no_memory_of_its_own_outside_its_driver():
+    """ai_desk 2026-12-20: a rule the owner gave was written to the CLI's memory of one work folder, which nothing else
+    read. The CLI's own memory is off in every agent's environment."""
+    env, _ = AgentTaskNode("a")._child_env()
+    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    env, _ = AgentTaskNode("b")._child_env(user_servers=True)
+    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" and env["MCP_CONNECTION_NONBLOCKING"] == "0"
+
+
 def test_agent_needs_its_settings_to_be_an_object():
     node = AgentTaskNode("a")
     with pytest.raises(ValueError):
