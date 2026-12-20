@@ -553,6 +553,34 @@ def test_add_dirs_under_the_named_root_give_every_folder_there(cli, work, tmp_pa
 
 
 @posix
+def test_read_only_dirs_are_added_with_their_edits_denied(cli, work):
+    # A folder the run reads and never edits: added, and 'Edit(<folder>/**)' joins the deny rules the settings have (a
+    # deny wins over any allow; the CLI's Edit rules hold for Write too: checked with the real CLI on 2026-12-20)
+    for name in ("a", "b", "proj/own"):
+        (work / name).mkdir(parents=True, exist_ok=True)
+
+    def ran(**props):
+        got = run_agent(make_agent(cli, work, named_dirs_env="WORK_ROOT", **props), "anything", work)
+        if got["error"]:
+            return got["error"][0], [], []
+        argv = json.loads(got["text"][0])["argv"]
+        added = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+        settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}
+        return "", added, (settings.get("permissions") or {}).get("deny") or []
+
+    a, b, own = (str((work / name).resolve()) for name in ("a", "b", "proj/own"))
+    why, added, deny = ran(read_only_dirs="${named}/*", add_dirs=own, settings=json.dumps({"permissions": {"deny": ["Bash(git push:*)"]}}))
+    # Every folder under the root but the working directory's own ('proj': writable), after the writable ones
+    assert not why and added == [own, a, b]
+    assert deny == ["Bash(git push:*)", f"Edit(/{a}/**)", f"Edit(/{b}/**)"]
+    # A writable folder inside a read-only one: the read-only one would take its edits, so the run is refused
+    why, _, _ = ran(read_only_dirs=str(work.resolve()))
+    assert "holds a folder the run may write" in why
+    # None given: no deny is added, no settings are made
+    assert ran()[2] == []
+
+
+@posix
 def test_agent_refuses_a_directory_that_holds_the_graphs_data(cli, tmp_path):
     flow = tmp_path / "ws" / "flows" / "default.vnf"
     data = flow / "graphs" / "g.vng" / "data"

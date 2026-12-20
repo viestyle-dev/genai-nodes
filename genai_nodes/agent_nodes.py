@@ -436,6 +436,16 @@ class AgentTaskNode(BaseNode):
             "data_type": "str",
             "default_value": "",
         },
+        "read_only_dirs": {
+            "description": (
+                "Directories the agent may read but not edit (comma-separated; written as 'add_dirs'). Each is added, and the "
+                "run's permissions deny edits in it ('Edit(<folder>/**)': a deny wins over any allow, and the CLI's Edit rules "
+                "hold for Write too). One that is the working directory or an 'add_dirs' folder, or inside one, is left out (it "
+                "is writable); one that holds a writable folder is refused. A command tool's commands are not bound by it"
+            ),
+            "data_type": "str",
+            "default_value": "",
+        },
         "named_dirs_env": {
             "description": "Name of the environment value holding the folder the 'named_dirs' input's names are under; empty = that input gives no folders",
             "data_type": "str",
@@ -681,6 +691,27 @@ class AgentTaskNode(BaseNode):
             self._named = []
             self._warn(f"{e}: the next runs use no named folders")
 
+    def _read_only_dirs(self, writable: list[pathlib.Path]) -> list[str]:
+        """The 'read_only_dirs' that exist, but those the run may write (the working directory, 'add_dirs' and what is
+        in them); a folder that holds a writable one is refused (its deny would take the writable one's edits)."""
+        places = [w.resolve() for w in writable]
+        found: list[str] = []
+        for name in _names(self.properties["read_only_dirs"]):
+            for folder in self._directories(name):
+                if not folder.is_dir():
+                    continue
+                folder = folder.resolve()
+                if any(folder == w or w in folder.parents for w in places):
+                    continue
+                if any(folder in w.parents for w in places):
+                    raise ValueError(f"read-only directory {folder} holds a folder the run may write")
+                if str(folder).startswith("\\\\"):
+                    raise ValueError(f"read-only directory {folder} is a network path, which a permission rule cannot name")
+                self._require_apart_from_data(folder, "the read-only directory")
+                if str(folder) not in found:
+                    found.append(str(folder))
+        return found
+
     def _named_dirs(self) -> list[pathlib.Path]:
         """The 'named_dirs' input's folders that exist, each strictly inside the folder of 'named_dirs_env' (a link
         that leads outside it is left out)."""
@@ -782,6 +813,7 @@ class AgentTaskNode(BaseNode):
             add_dirs += [str(d) for d in self._named_dirs() if str(d) not in add_dirs]
             for directory in add_dirs:
                 self._require_apart_from_data(pathlib.Path(directory), "the added directory")
+            read_only = self._read_only_dirs([cwd_path, *map(pathlib.Path, add_dirs)])
             user_rules = self._user_mcp_rules()
             any_server = self._any_server()
             all_servers = self._user_servers()
@@ -789,7 +821,7 @@ class AgentTaskNode(BaseNode):
             command = self._command(env.get("PATH", ""))
             session, resumed = (self._session, True) if self._session else (str(uuid.uuid4()), False)
             machine_mcp = self._machine_mcp_config()
-            argv = self._argv(command, cwd, add_dirs, session, resumed, user_rules, machine_mcp)
+            argv = self._argv(command, cwd, add_dirs, session, resumed, user_rules, machine_mcp, read_only)
             if self.properties["ask"]:
                 self._require_asking_is_sound()
                 self._ask_servers = self._given_servers(user_rules, machine_mcp)
@@ -1079,6 +1111,7 @@ class AgentTaskNode(BaseNode):
 
     def _argv(
         self, command: str, cwd: str, add_dirs: list[str], session: str, resumed: bool, user_rules: list[str], machine_mcp: str,
+        read_only: list[str] = (),
     ) -> list[str]:
         p = self.properties
         argv = [command, "-p", "--output-format", "stream-json", "--verbose"]
@@ -1119,6 +1152,11 @@ class AgentTaskNode(BaseNode):
             # The sandbox confines commands only: a run without them needs none (and starts where
             # the CLI has no sandbox, e.g. Windows)
             settings = _merged(_SANDBOX_SETTINGS, settings)
+        if read_only:
+            # The read-only folders' edits denied, added to the deny rules the settings have (merging would replace them)
+            permissions = dict(settings.get("permissions") or {}) if isinstance(settings.get("permissions"), dict) else {}
+            permissions["deny"] = [*(permissions.get("deny") or []), *(f"Edit({_rule_path(pathlib.Path(d))}/**)" for d in read_only)]
+            settings = {**settings, "permissions": permissions}
         if settings:
             data = self._data_dir()
             # ${graphs}: the folder holding the flow's graphs (<flow>/graphs/<graph>.vng/data)
@@ -1136,7 +1174,7 @@ class AgentTaskNode(BaseNode):
         if p["chrome"]:
             # A run of 'claude -p' has no Claude in Chrome unless asked for, whatever the user's '/chrome' says
             argv.append("--chrome")
-        for directory in add_dirs:
+        for directory in [*add_dirs, *read_only]:
             argv += ["--add-dir", directory]
         return argv
 
