@@ -106,7 +106,7 @@ _STDIO_IDLE_MS = 1_800_000  # the CLI's default idle limit for a call to a local
 # Tools that run commands: asking for them is refused when the commands are not in the sandbox
 _COMMAND_TOOLS = ("Bash", "PowerShell")
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what the CLI's --effort takes
-_OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_model")
+_OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_model", "read_only")
 
 
 def run_options(raw) -> dict:
@@ -129,6 +129,12 @@ def run_options(raw) -> dict:
             if number < 0 or (key == "timeout_s" and number == 0):
                 raise ValueError(f"options: {key} must be positive")
             options[key] = number
+    if "read_only" in value:
+        if not isinstance(value["read_only"], bool):
+            raise ValueError("options: read_only is true or false")
+        if value["read_only"]:
+            # This run edits no file of its folders (a reply that only reads, beside a run that writes): their edits denied
+            options["read_only"] = True
     return options
 
 
@@ -364,7 +370,7 @@ class AgentTaskNode(BaseNode):
                 "run": (
                     "Start a run now. A text is its prompt (a new session, the properties). JSON is the run's whole request: "
                     "{prompt, session? (to continue; a session is continued in the directory it was started in), directory? (a "
-                    "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?} "
+                    "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?, read_only?} "
                     "instead of the properties), dirs? (folders the run may also use: paths inside the graph's data folder, e.g. "
                     "[\"inbox/job-1\"]; one that does not exist is left out), schema? (a JSON Schema of an object: the CLI keeps "
                     "the answer to that form, and the answer's text is that object as JSON)}. Nothing is kept from one run to the next"
@@ -814,6 +820,8 @@ class AgentTaskNode(BaseNode):
             for directory in add_dirs:
                 self._require_apart_from_data(pathlib.Path(directory), "the added directory")
             read_only = self._read_only_dirs([cwd_path, *map(pathlib.Path, add_dirs)])
+            # A run asked to read only ('read_only' option): the edits of its working directory and added folders denied too
+            edits_denied = [cwd, *add_dirs] if self._options.get("read_only") else []
             user_rules = self._user_mcp_rules()
             any_server = self._any_server()
             all_servers = self._user_servers()
@@ -821,7 +829,7 @@ class AgentTaskNode(BaseNode):
             command = self._command(env.get("PATH", ""))
             session, resumed = (self._session, True) if self._session else (str(uuid.uuid4()), False)
             machine_mcp = self._machine_mcp_config()
-            argv = self._argv(command, cwd, add_dirs, session, resumed, user_rules, machine_mcp, read_only)
+            argv = self._argv(command, cwd, add_dirs, session, resumed, user_rules, machine_mcp, read_only, edits_denied)
             if self.properties["ask"]:
                 self._require_asking_is_sound()
                 self._ask_servers = self._given_servers(user_rules, machine_mcp)
@@ -1111,7 +1119,7 @@ class AgentTaskNode(BaseNode):
 
     def _argv(
         self, command: str, cwd: str, add_dirs: list[str], session: str, resumed: bool, user_rules: list[str], machine_mcp: str,
-        read_only: list[str] = (),
+        read_only: list[str] = (), edits_denied: list[str] = (),
     ) -> list[str]:
         p = self.properties
         argv = [command, "-p", "--output-format", "stream-json", "--verbose"]
@@ -1152,10 +1160,12 @@ class AgentTaskNode(BaseNode):
             # The sandbox confines commands only: a run without them needs none (and starts where
             # the CLI has no sandbox, e.g. Windows)
             settings = _merged(_SANDBOX_SETTINGS, settings)
-        if read_only:
-            # The read-only folders' edits denied, added to the deny rules the settings have (merging would replace them)
+        denied = [*read_only, *(d for d in edits_denied if d not in read_only)]
+        if denied:
+            # The read-only folders' edits denied (and, for a run that only reads, its own folders'), added to the deny
+            # rules the settings have (merging would replace them)
             permissions = dict(settings.get("permissions") or {}) if isinstance(settings.get("permissions"), dict) else {}
-            permissions["deny"] = [*(permissions.get("deny") or []), *(f"Edit({_rule_path(pathlib.Path(d))}/**)" for d in read_only)]
+            permissions["deny"] = [*(permissions.get("deny") or []), *(f"Edit({_rule_path(pathlib.Path(d))}/**)" for d in denied)]
             settings = {**settings, "permissions": permissions}
         if settings:
             data = self._data_dir()

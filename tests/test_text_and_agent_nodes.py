@@ -581,6 +581,31 @@ def test_read_only_dirs_are_added_with_their_edits_denied(cli, work):
 
 
 @posix
+def test_a_run_asked_to_read_only_has_the_edits_of_its_own_folders_denied(cli, work):
+    # A reply beside a goal's work (2026-12-23): it may read and run read-only commands, never edit a file of its folders.
+    # The run's own working directory and added folders join the deny rules; other runs of the node are unchanged
+    (work / "own").mkdir(parents=True, exist_ok=True)
+    own = str((work / "own").resolve())
+
+    def deny(options=None):
+        got = run_agent(make_agent(cli, work, add_dirs=own, settings=json.dumps({"permissions": {"deny": ["Bash(git push:*)"]}})),
+                        "anything", work, options=options)
+        assert not got["error"], got["error"]
+        argv = json.loads(got["text"][0])["argv"]
+        return (json.loads(argv[argv.index("--settings") + 1]).get("permissions") or {}).get("deny") or []
+
+    proj = str((work / "proj").resolve()) if (work / "proj").exists() else None
+    denied = deny({"read_only": True})
+    assert denied[0] == "Bash(git push:*)"
+    assert f"Edit(/{own}/**)" in denied and len(denied) == 3, denied
+    assert all(rule.startswith("Edit(/") for rule in denied[1:]) and (proj is None or f"Edit(/{proj}/**)" in denied)
+    assert deny() == ["Bash(git push:*)"]
+    assert deny({"read_only": False}) == ["Bash(git push:*)"]
+    with pytest.raises(ValueError):
+        agent_nodes.run_options({"read_only": "yes"})
+
+
+@posix
 def test_agent_refuses_a_directory_that_holds_the_graphs_data(cli, tmp_path):
     flow = tmp_path / "ws" / "flows" / "default.vnf"
     data = flow / "graphs" / "g.vng" / "data"
