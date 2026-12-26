@@ -303,6 +303,15 @@ if word == "refuse":
     emit({{"type": "result", "subtype": "error_max_budget", "is_error": True, "result": "budget reached",
           "session_id": session, "total_cost_usd": 1.0, "num_turns": 9, "duration_ms": 5}})
     sys.exit(1)
+if word == "leave":
+    # A run that leaves a process running (a server it started), told apart by its pid file in the working directory
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    open("left.pid", "w").write(str(child.pid))
+    emit({{"type": "result", "subtype": "success", "is_error": False, "result": "{{}}",
+          "session_id": session, "total_cost_usd": 0.0, "num_turns": 1, "duration_ms": 1}})
+    sys.exit(0)
 if word == "bare":
     # A failed run's result that says nothing of why: the reason is on stderr only
     print("the reason, on stderr", file=sys.stderr)
@@ -314,7 +323,8 @@ emit({{"type": "assistant", "message": {{"content": [
     {{"type": "tool_use", "name": "Read", "input": {{"file_path": "README.md"}}}},
 ]}}}})
 report = {{"argv": argv, "cwd": os.getcwd(), "env": sorted(os.environ), "key": os.environ.get("AGENT_KEY", ""),
-          "path": os.environ.get("PATH", ""), "prompt": prompt, "waits": os.environ.get("MCP_CONNECTION_NONBLOCKING", "")}}
+          "path": os.environ.get("PATH", ""), "prompt": prompt, "waits": os.environ.get("MCP_CONNECTION_NONBLOCKING", ""),
+          "temp": [os.environ.get(name, "") for name in ("TMPDIR", "TEMP", "TMP")]}}
 emit({{"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(report),
       "session_id": session, "total_cost_usd": 0.0123, "num_turns": 2, "duration_ms": 40}})
 '''
@@ -603,6 +613,45 @@ def test_a_run_asked_to_read_only_has_the_edits_of_its_own_folders_denied(cli, w
     assert deny({"read_only": False}) == ["Bash(git push:*)"]
     with pytest.raises(ValueError):
         agent_nodes.run_options({"read_only": "yes"})
+
+
+@posix
+def test_a_run_given_a_temporary_folder_has_its_programs_put_their_files_there(cli, work, tmp_path):
+    # ai_desk 2026-12-26: a goal's test runs left 50 GB each in the machine's temporary folder, and the disk filled. A run
+    # given its own folder (made when it starts) has TMPDIR, TEMP and TMP there; its driver removes it
+    temp = tmp_path / "visits" / "j1"
+    got = run_agent(make_agent(cli, work), "anything", work, options={"temp_dir": str(temp)})
+    assert not got["error"], got["error"]
+    assert json.loads(got["text"][0])["temp"] == [str(temp)] * 3 and temp.is_dir()
+    # In the CLI's sandbox its commands keep the folder the sandbox gives them
+    got = run_agent(make_agent(cli, work, sandbox=True, tools="default"), "anything", work, options={"temp_dir": str(tmp_path / "other")})
+    assert not got["error"], got["error"]
+    assert str(tmp_path / "other") not in json.loads(got["text"][0])["temp"] and not (tmp_path / "other").exists()
+    with pytest.raises(ValueError):
+        agent_nodes.run_options({"temp_dir": "relative/place"})
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return not state or state.startswith("Z")
+
+
+@posix
+def test_what_a_run_leaves_running_ends_with_it(cli, work):
+    # As on Windows (a job object): a process the run started and left running ends when the run ends (before its
+    # driver removes the run's temporary folder)
+    got = run_agent(make_agent(cli, work), "leave", work)
+    assert not got["error"], got["error"]
+    pid = int((work / "proj" / "left.pid").read_text())
+
+    async def ended():
+        await until(lambda: _gone(pid), 10)
+
+    asyncio.run(ended())
 
 
 @posix

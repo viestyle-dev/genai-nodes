@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ class AgentProcess:
             code = proc.wait()
         if sys.platform == "win32":
             _end_job(proc)  # what the run started and left running ends with it
+        else:
+            _end_group(proc)  # the same: what it started in its session and left running (a server, a test run)
         self._post(self._on_exit, code, "\n".join(self._stderr), self._stopped)
 
     def _drain_stderr(self, proc: subprocess.Popen):
@@ -306,6 +309,24 @@ def _windows_job(proc: subprocess.Popen):
         return job
     except (OSError, AttributeError, ValueError):
         return None
+
+
+def _end_group(proc: subprocess.Popen, grace: float = 3.0):
+    """End what is left of the CLI's process group once the CLI has ended (POSIX): asked to end, then killed. Its
+    temporary folder can go then (what a run started does not write there after it)."""
+    try:
+        os.killpg(proc.pid, 0)
+    except OSError:
+        return  # nothing of it is left
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        ends = time.monotonic() + grace
+        while time.monotonic() < ends:
+            time.sleep(0.05)
+            os.killpg(proc.pid, 0)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 def _end_job(proc: subprocess.Popen) -> bool:

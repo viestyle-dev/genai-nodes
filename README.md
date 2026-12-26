@@ -230,10 +230,13 @@ What the agent may do is set on the node, not left to the prompt:
 | `model`, `effort` | The model (`--model`, which wins over the model of the settings the CLI reads) and the effort (`--effort`: `low`, `medium`, `high`, `xhigh`, `max`); empty = the CLI's own |
 
 What a run uses can also come from the graph, run by run: a request's
-`options` is `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?}`
-in place of the properties (none = the properties). `fallback_model` is passed
-as `--fallback-model` (the model the CLI turns to when the first one cannot be
-used). A value the node does not take (an effort that is not one of the five,
+`options` is `{model?, effort?, max_budget_usd?, timeout_s?, fallback_model?,
+read_only?, temp_dir?}` in place of the properties (none = the properties).
+`fallback_model` is passed as `--fallback-model` (the model the CLI turns to
+when the first one cannot be used). `temp_dir` (an absolute path) is made and
+given to the run as `TMPDIR`, `TEMP` and `TMP`, so the files its programs leave
+there go when the caller removes the folder (a sandboxed run with a command
+tool keeps the sandbox's own). A value the node does not take (an effort that is not one of the five,
 a key it does not know) refuses the run, and its outcome says why. The
 outcome's `usage` says what ran: `model`, `models` (every model the CLI
 used in the run, for example after a fallback), the `effort`, the tools it

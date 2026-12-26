@@ -106,7 +106,8 @@ _STDIO_IDLE_MS = 1_800_000  # the CLI's default idle limit for a call to a local
 # Tools that run commands: asking for them is refused when the commands are not in the sandbox
 _COMMAND_TOOLS = ("Bash", "PowerShell")
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what the CLI's --effort takes
-_OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_model", "read_only")
+_OPTION_KEYS = ("model", "effort", "max_budget_usd", "timeout_s", "fallback_model", "read_only", "temp_dir")
+_TEMP_NAMES = ("TMPDIR", "TEMP", "TMP")  # where programs put their temporary files
 
 
 def run_options(raw) -> dict:
@@ -135,6 +136,12 @@ def run_options(raw) -> dict:
         if value["read_only"]:
             # This run edits no file of its folders (a reply that only reads, beside a run that writes): their edits denied
             options["read_only"] = True
+    if value.get("temp_dir"):
+        # The run's own temporary folder (made when it starts; its driver removes it): what the run's programs leave
+        # there goes with it, not into the machine's temporary folder
+        if not isinstance(value["temp_dir"], str) or not os.path.isabs(value["temp_dir"]):
+            raise ValueError("options: temp_dir is an absolute path")
+        options["temp_dir"] = value["temp_dir"]
     return options
 
 
@@ -370,8 +377,9 @@ class AgentTaskNode(BaseNode):
                 "run": (
                     "Start a run now. A text is its prompt (a new session, the properties). JSON is the run's whole request: "
                     "{prompt, session? (to continue; a session is continued in the directory it was started in), directory? (a "
-                    "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?, read_only?} "
-                    "instead of the properties), dirs? (folders the run may also use: paths inside the graph's data folder, e.g. "
+                    "path under 'working_directory'), options? ({model?, effort?, max_budget_usd?, timeout_s?, fallback_model?, read_only?, temp_dir? (an absolute "
+                    "folder made for the run: its TMPDIR, TEMP and TMP, unless its commands are in the sandbox)} instead of the "
+                    "properties), dirs? (folders the run may also use: paths inside the graph's data folder, e.g. "
                     "[\"inbox/job-1\"]; one that does not exist is left out), schema? (a JSON Schema of an object: the CLI keeps "
                     "the answer to that form, and the answer's text is that object as JSON)}. Nothing is kept from one run to the next"
                 ),
@@ -826,6 +834,11 @@ class AgentTaskNode(BaseNode):
             any_server = self._any_server()
             all_servers = self._user_servers()
             env, secrets = self._child_env(user_servers=bool(user_rules) or any_server or all_servers)
+            temp = self._options.get("temp_dir")
+            if temp and not (self.properties["sandbox"] and _runs_commands(str(self.properties["tools"]))):
+                # (a run whose commands are in the CLI's sandbox keeps the temporary folder the sandbox gives them)
+                pathlib.Path(temp).mkdir(parents=True, exist_ok=True)
+                env.update({name: temp for name in _TEMP_NAMES})
             command = self._command(env.get("PATH", ""))
             session, resumed = (self._session, True) if self._session else (str(uuid.uuid4()), False)
             machine_mcp = self._machine_mcp_config()
